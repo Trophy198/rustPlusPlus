@@ -42,5 +42,8 @@ module.exports = {
         clientId: process.env.RPP_DISCORD_CLIENT_ID || '',
         token: process.env.RPP_DISCORD_TOKEN || '', /* set in .env (see .env.example) */
         needAdminPrivileges: process.env.RPP_NEED_ADMIN_PRIVILEGES || false, /* If true, only admins can delete (server, switch..), manage credentials and reset a channel */
+    },
+    battlemetrics: {
+        token: process.env.RPP_BATTLEMETRICS_TOKEN || '',
     }
 };

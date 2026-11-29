@@ -39,10 +39,10 @@ module.exports = {
             .setDescription('Web UI (live map and team timeline) access for this Discord server.')
             .addSubcommand(subcommand => subcommand
                 .setName('password')
-                .setDescription('Set the password people need to open the Web UI for this Discord server.')
+                .setDescription('Set the code people need to open the Web UI for this Discord server.')
                 .addStringOption(option => option
                     .setName('password')
-                    .setDescription(`The new password (at least ${WebAuth.MIN_PASSWORD_LENGTH} characters).`)
+                    .setDescription(`The new code, like a code lock: ${WebAuth.MIN_PASSWORD_LENGTH} digits (longer and letters work too).`)
                     .setMinLength(WebAuth.MIN_PASSWORD_LENGTH)
                     .setMaxLength(WebAuth.MAX_PASSWORD_LENGTH)
                     .setRequired(true)))
@@ -51,7 +51,7 @@ module.exports = {
                 .setDescription('Show the Web UI link for this Discord server.'))
             .addSubcommand(subcommand => subcommand
                 .setName('disable')
-                .setDescription('Remove the password, so the Web UI can no longer be opened for this Discord server.'));
+                .setDescription('Remove the code, so the Web UI can no longer be opened for this Discord server.'));
     },
 
     async execute(client, interaction) {
@@ -73,7 +73,7 @@ module.exports = {
             const hasPassword = WebAuth.passwordRecord(client, guildId) !== null;
             return reply(hasPassword ? 0 : 1, hasPassword ?
                 `Web UI: ${loginUrl(guildId)}` :
-                'No password is set yet. Set one with /web password first.');
+                'No code is set yet. Set one with /web password first.');
         }
 
         /* Changing access is for administrators when the bot is configured that way. */
@@ -86,17 +86,18 @@ module.exports = {
         if (subcommand === 'password') {
             const password = interaction.options.getString('password');
             if (password.length < WebAuth.MIN_PASSWORD_LENGTH) {
-                return reply(1, `The password needs at least ${WebAuth.MIN_PASSWORD_LENGTH} characters.`);
+                return reply(1, `The code needs at least ${WebAuth.MIN_PASSWORD_LENGTH} characters.`);
             }
 
-            WebAuth.setPassword(client, guildId, password);
+            WebAuth.setPassword(client, guildId, password, interaction.user.id);
             WebServer.dropSessions(guildId);
 
             client.log(client.intlGet(null, 'infoCap'), client.intlGet(null, 'slashCommandValueChange', {
                 id: `${verifyId}`,
                 value: 'web password set'
             }));
-            return reply(0, `Web UI password set. Everyone has to log in again.\n+ Link: ${loginUrl(guildId)}`);
+            return reply(0, `Web UI code set. Everyone has to log in again.\n+ Link: ${loginUrl(guildId)}\n` +
+                `+ After ${WebAuth.MAX_FAILED_ATTEMPTS} wrong attempts the code is locked and you get a message to set a new one.`);
         }
 
         if (subcommand === 'disable') {
@@ -107,7 +108,7 @@ module.exports = {
                 id: `${verifyId}`,
                 value: 'web password removed'
             }));
-            return reply(0, 'Web UI password removed. Nobody can open the Web UI for this Discord server now.');
+            return reply(0, 'Web UI code removed. Nobody can open the Web UI for this Discord server now.');
         }
     },
 };

@@ -196,9 +196,20 @@ function handleLogin(req, res) {
         }
 
         const record = WebAuth.passwordRecord(theClient, guildId);
-        if (!record || !WebAuth.verifyPassword(form.get('password') || '', record)) {
+        if (!record) {
             WebAuth.attemptFailed(ip, guildId);
-            return sendLoginPage(res, 401, guildId, 'Wrong password.');
+            return sendLoginPage(res, 401, guildId, 'No code is set for this server. Set one in Discord with /web password.');
+        }
+        if (!WebAuth.verifyPassword(form.get('password') || '', record)) {
+            WebAuth.attemptFailed(ip, guildId);
+            const failure = WebAuth.registerFailure(theClient, guildId);
+            if (failure.locked) {
+                dropSessions(guildId);
+                notifyCodeLocked(guildId, failure.record);
+                return sendLoginPage(res, 401, guildId,
+                    'Too many wrong codes. The code was locked: set a new one in Discord with /web password.');
+            }
+            return sendLoginPage(res, 401, guildId, 'Wrong code.');
         }
 
         WebAuth.attemptSucceeded(ip, guildId);
@@ -206,6 +217,54 @@ function handleLogin(req, res) {
         res.writeHead(303, { 'Set-Cookie': WebAuth.loginCookie(theClient, req, guildId) + secure, 'Location': '/timeline' });
         res.end();
     });
+}
+
+/*
+    Tell the Discord server that its code was discarded: a direct message to whoever set it (then
+    the credential hoster, then the server owner, when that fails), and a line in the activity channel.
+*/
+async function notifyCodeLocked(guildId, record) {
+    const client = theClient;
+    if (!client || !client.users || !client.channels) return;
+
+    const guild = client.guilds && client.guilds.cache ? client.guilds.cache.get(guildId) : null;
+    const where = guild ? `"${guild.name}"` : 'your Discord server';
+    const text = `The Web UI code for ${where} was locked after ${WebAuth.MAX_FAILED_ATTEMPTS} wrong attempts, ` +
+        'and everyone was logged out. Set a new one with `/web password`.';
+
+    client.log('WEB', `Web UI code locked for guild ${guildId} after ${WebAuth.MAX_FAILED_ATTEMPTS} wrong attempts.`, 'warn');
+
+    const recipients = [];
+    if (record && record.setBy) recipients.push(record.setBy);
+    try {
+        const credentials = JSON.parse(Fs.readFileSync(
+            Path.join(__dirname, '..', '..', 'credentials', `${guildId}.json`), 'utf8'));
+        const hoster = credentials && credentials.hoster ? credentials[credentials.hoster] : null;
+        if (hoster && hoster.discord_user_id && !recipients.includes(hoster.discord_user_id)) {
+            recipients.push(hoster.discord_user_id);
+        }
+    }
+    catch (e) { /* no credentials file */ }
+    if (guild && guild.ownerId && !recipients.includes(guild.ownerId)) recipients.push(guild.ownerId);
+
+    for (const userId of recipients) {
+        try {
+            const user = await client.users.fetch(userId);
+            await user.send(text);
+            break;      /* one person is enough: the next one is only a fallback */
+        }
+        catch (e) { /* direct messages closed or user gone: try the next one */ }
+    }
+
+    try {
+        const instance = client.getInstance(guildId);
+        const channelId = instance && instance.channelId ? instance.channelId.activity : null;
+        if (channelId) {
+            const channel = await client.channels.fetch(channelId);
+            await channel.send({ content: `@everyone ${text}`, allowedMentions: { parse: ['everyone'] } });
+        }
+    }
+    catch (e) { /* channel missing or no permission */ }
 }
 
 function escapeHtml(text) {
@@ -217,10 +276,10 @@ function sendLoginPage(res, status, guildId, error) {
     const form = safeGuildId ? `
         <form method="post" action="/login">
             <input type="hidden" name="g" value="${safeGuildId}" />
-            <input type="password" name="password" placeholder="Password" autofocus required maxlength="128" />
+            <input type="password" name="password" placeholder="Code" autofocus required maxlength="128" />
             <button type="submit">Log in</button>
         </form>
-        <p class="hint">The password is set in your Discord server with <code>/web password</code>.</p>` : `
+        <p class="hint">The code is set in your Discord server with <code>/web password</code>.</p>` : `
         <p class="hint">Run <code>/web link</code> in your Discord server and open the link it gives you.</p>`;
 
     res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });

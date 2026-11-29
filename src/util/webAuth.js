@@ -25,9 +25,14 @@ const Path = require('path');
 /*
     Access control for the Web UI.
 
-    Every guild has its own password (set with the /web Discord command, stored as a scrypt hash in
-    the guild's instance file). Logging in with it gives access to that guild's data only, through
-    a signed cookie. Changing or removing the password invalidates the guild's sessions.
+    Every guild has its own code (set with the /web Discord command, stored as a scrypt hash in the
+    guild's instance file). Logging in with it gives access to that guild's data only, through a
+    signed cookie. Changing or removing the code invalidates the guild's sessions.
+
+    The code may be as short as a 4-digit code lock code. What makes that safe is the guild-wide
+    limit: wrong attempts are counted per code, no matter where they come from, and after
+    MAX_FAILED_ATTEMPTS the code is discarded and has to be set again in Discord. Guessing a
+    4-digit code then succeeds with a chance of 0.2% per code, however long somebody keeps trying.
 
     Requests from the machine itself (loopback, not forwarded by a proxy) are trusted and see every
     guild, unless web.auth is 'always'.
@@ -37,10 +42,12 @@ const COOKIE_NAME = 'rpp_session';
 const SESSION_SECONDS = 30 * 24 * 60 * 60;
 const SECRET_FILE = Path.join(__dirname, '..', '..', 'data', 'webSessionSecret');
 
-const MIN_PASSWORD_LENGTH = 6;
+const MIN_PASSWORD_LENGTH = 4;
 const MAX_PASSWORD_LENGTH = 128;
 
-const MAX_ATTEMPTS = 5;
+const MAX_FAILED_ATTEMPTS = 20;      /* per code, from anywhere: then the code is discarded */
+
+const MAX_ATTEMPTS = 5;             /* per address and guild, per window: slows a single source down */
 const ATTEMPT_WINDOW_MS = 5 * 60 * 1000;
 const attempts = new Map();    /* `${ip}|${guildId}` -> { count, resetAt } */
 
@@ -73,7 +80,8 @@ function hashPassword(password) {
     return {
         salt: salt.toString('hex'),
         hash: Crypto.scryptSync(password, salt, 64).toString('hex'),
-        updatedAt: Math.floor(Date.now() / 1000)
+        updatedAt: Math.floor(Date.now() / 1000),
+        failedAttempts: 0
     };
 }
 
@@ -91,10 +99,27 @@ function passwordRecord(client, guildId) {
     return instance && instance.webPassword ? instance.webPassword : null;
 }
 
-function setPassword(client, guildId, password) {
+function setPassword(client, guildId, password, setBy = null) {
     const instance = client.getInstance(guildId);
-    instance.webPassword = hashPassword(password);
+    instance.webPassword = { ...hashPassword(password), setBy: setBy };
     client.setInstance(guildId, instance);
+}
+
+/*
+    Count a wrong code for this guild. Returns { locked, record }: locked is true when this attempt
+    used up the code, which is then removed (record is what it was, for the notification).
+*/
+function registerFailure(client, guildId) {
+    const instance = client.getInstance(guildId);
+    const record = instance && instance.webPassword;
+    if (!record) return { locked: false, record: null };
+
+    record.failedAttempts = (record.failedAttempts || 0) + 1;
+    const locked = record.failedAttempts >= MAX_FAILED_ATTEMPTS;
+    if (locked) delete instance.webPassword;
+    client.setInstance(guildId, instance);
+
+    return { locked: locked, record: record };
 }
 
 function clearPassword(client, guildId) {
@@ -200,8 +225,8 @@ function attemptSucceeded(ip, guildId) {
 }
 
 module.exports = {
-    MIN_PASSWORD_LENGTH, MAX_PASSWORD_LENGTH,
-    hashPassword, verifyPassword, passwordRecord, setPassword, clearPassword,
+    MIN_PASSWORD_LENGTH, MAX_PASSWORD_LENGTH, MAX_FAILED_ATTEMPTS,
+    hashPassword, verifyPassword, passwordRecord, setPassword, clearPassword, registerFailure,
     getAccess, canSee, hasAnyAccess, loginCookie, logoutCookie,
     attemptAllowed, attemptFailed, attemptSucceeded
 };

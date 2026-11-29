@@ -30,6 +30,7 @@ const TeamHistoryHandler = require('../handlers/teamHistoryHandler.js');
 const Time = require('../structures/Time');
 const TimeHandler = require('../handlers/timeHandler.js');
 const VendingMachines = require('../handlers/vendingMachineHandler.js');
+const WebServer = require('../util/webServer.js');
 
 module.exports = {
     pollingHandler: async function (rustplus, client) {
@@ -71,5 +72,15 @@ module.exports = {
         await InformationHandler.handler(rustplus);
         await StorageMonitorHandler.handler(rustplus, client);
         await SmartAlarmHandler.handler(rustplus, client);
+
+        /* Push a live snapshot to the Web UI - only while a browser is watching, so this
+           costs nothing on a constrained host when the UI is idle. Never break polling. */
+        try {
+            if (WebServer.hasClients()) {
+                const snapshot = WebServer.buildSnapshot(rustplus, teamInfo.teamInfo, mapMarkers.mapMarkers);
+                if (snapshot) WebServer.broadcast(rustplus.guildId, snapshot);
+            }
+        }
+        catch (e) { /* ignore web UI errors */ }
     },
 };

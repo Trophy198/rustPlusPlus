@@ -29,6 +29,10 @@ module.exports = {
         teamHistoryRetentionDays: process.env.RPP_TEAM_HISTORY_RETENTION_DAYS !== undefined ?
             Number(process.env.RPP_TEAM_HISTORY_RETENTION_DAYS) : 45, /* Wipes idle for longer are deleted, 0 keeps everything */
     },
+    web: {
+        enabled: process.env.RPP_WEB_ENABLED !== 'false', /* Live map Web UI (default on) */
+        port: parseInt(process.env.RPP_WEB_PORT) || 3000,
+    },
     discord: {
         username: process.env.RPP_DISCORD_USERNAME || 'localrustplusjs_version',
         clientId: process.env.RPP_DISCORD_CLIENT_ID || '',

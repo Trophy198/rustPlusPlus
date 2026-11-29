@@ -112,6 +112,18 @@ class TeamHistoryStorage {
             );
         `);
 
+        /* Named parts of a wipe that somebody chose to keep. A wipe with one is never pruned. */
+        this.db.exec(`
+            CREATE TABLE IF NOT EXISTS team_saved (
+                id INTEGER PRIMARY KEY,
+                wipe_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                from_ts INTEGER NOT NULL,
+                to_ts INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+        `);
+
         /* Columns added after the first release. */
         const wipeColumns = this.db.prepare('PRAGMA table_info(team_wipe)').all().map((column) => column.name);
         if (!wipeColumns.includes('monuments')) {
@@ -169,14 +181,29 @@ class TeamHistoryStorage {
                 SELECT ts, steam_id AS steamId, x, y, state FROM team_position
                 WHERE wipe_id = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC
             `),
-            deleteOldPositions: this.db.prepare(`
-                DELETE FROM team_position WHERE wipe_id IN (SELECT id FROM team_wipe WHERE last_ts < ?)
+            listSaved: this.db.prepare(`
+                SELECT s.id, s.wipe_id AS wipeId, s.name, s.from_ts AS fromTs, s.to_ts AS toTs,
+                    s.created_at AS createdAt, w.guild_id AS guildId, w.server_name AS serverName
+                FROM team_saved s JOIN team_wipe w ON w.id = s.wipe_id ORDER BY s.created_at DESC
             `),
-            deleteOldMembers: this.db.prepare(`
-                DELETE FROM team_member WHERE wipe_id IN (SELECT id FROM team_wipe WHERE last_ts < ?)
+            getSaved: this.db.prepare(`
+                SELECT s.id, s.wipe_id AS wipeId, s.name, s.from_ts AS fromTs, s.to_ts AS toTs,
+                    s.created_at AS createdAt, w.guild_id AS guildId
+                FROM team_saved s JOIN team_wipe w ON w.id = s.wipe_id WHERE s.id = ?
             `),
-            listOldWipes: this.db.prepare(`SELECT id FROM team_wipe WHERE last_ts < ?`),
-            deleteOldWipes: this.db.prepare(`DELETE FROM team_wipe WHERE last_ts < ?`)
+            countSaved: this.db.prepare(`
+                SELECT COUNT(*) AS n FROM team_saved s JOIN team_wipe w ON w.id = s.wipe_id WHERE w.guild_id = ?
+            `),
+            insertSaved: this.db.prepare(`
+                INSERT INTO team_saved (wipe_id, name, from_ts, to_ts, created_at) VALUES (?, ?, ?, ?, ?)
+            `),
+            deleteSaved: this.db.prepare(`DELETE FROM team_saved WHERE id = ?`),
+            listOldWipes: this.db.prepare(`
+                SELECT id FROM team_wipe WHERE last_ts < ? AND id NOT IN (SELECT wipe_id FROM team_saved)
+            `),
+            deleteWipePositions: this.db.prepare(`DELETE FROM team_position WHERE wipe_id = ?`),
+            deleteWipeMembers: this.db.prepare(`DELETE FROM team_member WHERE wipe_id = ?`),
+            deleteWipe: this.db.prepare(`DELETE FROM team_wipe WHERE id = ?`)
         };
     }
 
@@ -295,14 +322,42 @@ class TeamHistoryStorage {
         }));
     }
 
-    /* Removes wipes that have had no activity since olderThanTs. Returns the number of wipes removed. */
+    listSaved() {
+        return this.statements.listSaved.all().map((saved) => ({ ...saved }));
+    }
+
+    getSaved(savedId) {
+        const saved = this.statements.getSaved.get(savedId);
+        return saved === undefined ? null : { ...saved };
+    }
+
+    countSaved(guildId) {
+        return Number(this.statements.countSaved.get(`${guildId}`).n);
+    }
+
+    /* Keep [fromTs, toTs] of a wipe under a name. Returns the new id. */
+    addSaved(wipeId, name, fromTs, toTs) {
+        const result = this.statements.insertSaved.run(wipeId, name, fromTs, toTs, Math.floor(Date.now() / 1000));
+        return Number(result.lastInsertRowid);
+    }
+
+    deleteSaved(savedId) {
+        this.statements.deleteSaved.run(savedId);
+    }
+
+    /*
+        Removes wipes that have had no activity since olderThanTs, except the ones something was saved
+        from. Returns the number of wipes removed.
+    */
     prune(olderThanTs) {
-        for (const wipe of this.statements.listOldWipes.all(olderThanTs)) {
+        const wipes = this.statements.listOldWipes.all(olderThanTs);
+        for (const wipe of wipes) {
             Fs.rmSync(this.mapPath(wipe.id), { force: true });
+            this.statements.deleteWipePositions.run(wipe.id);
+            this.statements.deleteWipeMembers.run(wipe.id);
+            this.statements.deleteWipe.run(wipe.id);
         }
-        this.statements.deleteOldPositions.run(olderThanTs);
-        this.statements.deleteOldMembers.run(olderThanTs);
-        return Number(this.statements.deleteOldWipes.run(olderThanTs).changes);
+        return wipes.length;
     }
 }
 

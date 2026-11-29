@@ -46,6 +46,7 @@ module.exports = {
 
         /* Stop current tasks */
         clearInterval(rustplus.pollingTaskId);
+        require('../handlers/teamHistoryHandler.js').stop(rustplus);
         clearInterval(rustplus.tokensReplenishTaskId);
         clearTimeout(rustplus.inGameChatTimeout);
 

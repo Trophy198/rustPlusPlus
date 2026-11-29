@@ -66,6 +66,16 @@
     #days button { font-size: 12px; padding: 3px 10px; color: #b9b2a5; }
     #days button.on { background: #cd412b; border-color: #cd412b; color: #fff; }
     #play, #toStart, #toEnd { min-width: 0; }
+    #bar { position: relative; }
+    #saveBox {
+        position: absolute; right: 14px; bottom: calc(100% + 8px); z-index: 3; width: 300px; display: none;
+        background: rgba(27,24,21,.97); border: 1px solid #3a352e; border-radius: 8px; padding: 12px; font-size: 12px;
+    }
+    #saveBox.open { display: block; }
+    #saveBox input { width: 100%; background: #26221d; color: #e6e1d8; border: 1px solid #3a352e; border-radius: 5px;
+        padding: 6px 8px; font: inherit; font-size: 13px; margin: 6px 0 8px; }
+    #saveBox .row { display: flex; gap: 8px; justify-content: flex-end; }
+    #saveWhat { color: #8a8377; } #saveError { color: #ff7a66; min-height: 16px; margin-bottom: 6px; }
     #layersBtn { position: absolute; left: 10px; top: 10px; z-index: 2; background: rgba(27,24,21,.92); }
     #layers {
         position: absolute; left: 10px; top: 44px; z-index: 2; width: 208px; max-height: calc(100% - 56px);
@@ -144,7 +154,15 @@
         <label class="optional"><input type="checkbox" id="skipIdle" checked /> Skip time with nobody online</label>
         <label><input type="checkbox" id="follow" /> Follow selected</label>
         <button id="wide" title="Show only the map (F)">Map only</button>
+        <button id="saveBtn" class="optional" title="Keep what is shown now, so it is not deleted after 30 days">Save</button>
+        <button id="deleteSaved" class="optional" style="display:none">Delete saved</button>
         <span id="range"></span>
+    </div>
+    <div id="saveBox">
+        <div>Save <span id="saveWhat"></span></div>
+        <input id="saveName" maxlength="60" placeholder="Name" />
+        <div id="saveError"></div>
+        <div class="row"><button id="saveCancel">Cancel</button><button id="saveOk">Save</button></div>
     </div>
     <div id="days"></div>
     <canvas id="strip" height="60"></canvas>
@@ -166,6 +184,11 @@ let wipe = null, members = [], t = 0, playing = false, lastFrame = 0, dirty = tr
 let activeTs = [];                         /* sorted timestamps at which somebody is online */
 let days = [];                             /* [{ key, label, from, to }] play days with activity */
 const range = { from: 0, to: 0, key: 'all' };   /* the part of the wipe currently shown */
+let savedList = [];                        /* saved recordings this viewer may see */
+let currentSaved = null;                   /* the saved recording being viewed, if any */
+let stripDirty = true;                     /* the cached drawing of the activity strip is out of date */
+const stripCache = document.createElement('canvas');
+const LOD_METERS = 30;                     /* spacing of the simplified track used when zoomed out */
 let stripRows = [];                        /* members that were online at some point in the range */
 let wide = false;                          /* map-only mode */
 const GRID_DIAMETER = 146.28571;           /* size of one Rust map grid cell in meters */
@@ -192,29 +215,53 @@ function lastAtOrBefore(arr, value) {
 
 /* ---------- data ---------- */
 
-async function loadWipes() {
-    const response = await fetch('/api/history/wipes');
+async function loadWipes(select) {
+    const [response, savedResponse] = await Promise.all([fetch('/api/history/wipes'), fetch('/api/history/saved')]);
     if (response.status === 401) { location.href = '/login'; return; }
     const wipes = await response.json();
+    savedList = savedResponse.ok ? await savedResponse.json() : [];
+
     const sel = $('wipeSel');
     sel.innerHTML = '';
+    const group = (label) => { const g = document.createElement('optgroup'); g.label = label; sel.appendChild(g); return g; };
+    const option = (parent, value, text) => { const o = document.createElement('option'); o.value = value; o.textContent = text; parent.appendChild(o); };
+
+    if (savedList.length > 0) {
+        const g = group('Saved');
+        for (const saved of savedList) option(g, 's:' + saved.id, `★ ${saved.name}`);
+    }
+    const g = savedList.length > 0 ? group('Wipes') : sel;
     for (const w of wipes) {
-        const o = document.createElement('option');
         const wiped = w.wipeTime ? new Date(w.wipeTime * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '?';
-        o.value = w.id;
-        o.textContent = `${w.serverName || w.serverId} · wiped ${wiped}`;
-        sel.appendChild(o);
+        option(g, 'w:' + w.id, `${w.serverName || w.serverId} · wiped ${wiped}`);
     }
     if (wipes.length === 0) {
         showEmpty('No team history recorded yet. It starts as soon as the bot is connected to a server.');
         return;
     }
-    const wanted = Number(new URLSearchParams(location.hash.slice(1)).get('wipe'));
-    if (wipes.some((w) => w.id === wanted)) sel.value = wanted;
-    loadWipe(Number(sel.value));
+
+    const params = new URLSearchParams(location.hash.slice(1));
+    let wanted = select || (params.get('saved') ? 's:' + params.get('saved') : 'w:' + params.get('wipe'));
+    if (![...sel.options].some((o) => o.value === wanted)) wanted = 'w:' + wipes[0].id;
+    sel.value = wanted;
+    openSelection(select !== undefined);
 }
 
-async function loadWipe(id) {
+/* Load what the selector points at: a wipe, or a saved part of one. */
+function openSelection(fresh) {
+    const [kind, id] = $('wipeSel').value.split(':');
+    if (fresh) history.replaceState(null, '', location.pathname);
+    if (kind === 's') {
+        const saved = savedList.find((entry) => entry.id === Number(id));
+        if (saved) return loadWipe(saved.wipeId, saved);
+    }
+    return loadWipe(Number(id), null);
+}
+
+async function loadWipe(id, saved) {
+    currentSaved = saved || null;
+    $('deleteSaved').style.display = currentSaved ? '' : 'none';
+    $('deleteSaved').textContent = 'Delete saved';
     setPlaying(false);
     $('status').textContent = 'loading…';
     const response = await fetch('/api/history/wipe/' + id);
@@ -242,13 +289,14 @@ async function loadWipe(id) {
             m.dist[j] = m.dist[j - 1] + (moving ? Math.hypot(m.x[j] - m.x[j - 1], m.y[j] - m.y[j - 1]) : 0);
             m.onlineSecs[j] = m.onlineSecs[j - 1] + (linked && (a & ONLINE) ? m.ts[j] - m.ts[j - 1] : 0);
         }
+        m.lod = buildLod(m, LOD_METERS);
         if (m.avatar) setAvatar(m, m.avatar);
     });
     activeTs = [...stamps].sort((a, b) => a - b);
 
     buildDays();
     const params = new URLSearchParams(location.hash.slice(1));
-    setRange(params.get('day') || 'all', Number(params.get('t')));
+    setRange(currentSaved ? 'saved' : (params.get('day') || 'all'), Number(params.get('t')));
 
     mapReady = false;
     if (wipe.hasMap) {
@@ -296,8 +344,30 @@ function buildDays() {
         box.appendChild(b);
     };
     add('all', 'Whole wipe');
+    if (currentSaved) add('saved', `★ ${currentSaved.name}`);
     days.forEach((day, i) => add(day.key, `Day ${i + 1} · ${day.label}`));
-    box.style.display = days.length > 1 ? 'flex' : 'none';
+    box.style.display = days.length > 1 || currentSaved ? 'flex' : 'none';
+    if (currentSaved) {
+        days.push({ key: 'saved', label: currentSaved.name,
+            from: Math.max(wipe.firstTs, currentSaved.fromTs), to: Math.min(wipe.lastTs, currentSaved.toTs) });
+    }
+}
+
+/*
+    Simplified copy of a track for drawing long trails while zoomed out: points closer than `meters`
+    to the last kept one are dropped, but every point where a segment starts, ends or changes state stays.
+*/
+function buildLod(m, meters) {
+    const lod = { ts: [], x: [], y: [], state: [] }, n = m.ts.length;
+    let lx = 0, ly = 0;
+    for (let j = 0; j < n; j++) {
+        const edge = j === 0 || j === n - 1 || (m.state[j] & BREAK) || (m.state[j] & 3) !== (m.state[j - 1] & 3) ||
+            (m.state[j + 1] & BREAK) || (m.state[j + 1] & 3) !== (m.state[j] & 3);
+        if (!edge && Math.hypot(m.x[j] - lx, m.y[j] - ly) < meters) continue;
+        lod.ts.push(m.ts[j]); lod.x.push(m.x[j]); lod.y.push(m.y[j]); lod.state.push(m.state[j]);
+        lx = m.x[j]; ly = m.y[j];
+    }
+    return lod;
 }
 
 function setRange(key, wantedT) {
@@ -325,6 +395,7 @@ function setRange(key, wantedT) {
 
 /* The size of the map area changed (strip height, map-only mode): keep the current zoom and position. */
 function layoutChanged() {
+    stripDirty = true;
     resizeCanvas();
     const m = meta(), w = canvas.width / dpr(), h = canvas.height / dpr();
     const fit = Math.min(w / m.width, h / m.height);
@@ -536,9 +607,12 @@ function drawPlainGrid(m) {
 
 /* Glowing trail that fades with age. Track segments are not connected across breaks, deaths or offline time. */
 function drawTrail(mem, from, to) {
-    const end = lastAtOrBefore(mem.ts, to);
+    const m = meta();
+    const pxPerMeter = view.scale * (m.width - 2 * m.margin) / m.size;
+    const src = LOD_METERS * pxPerMeter < 2.5 ? mem.lod : mem;      /* zoomed out: the simplified track is enough */
+    const end = lastAtOrBefore(src.ts, to);
     if (end < 0) return;
-    const start = Math.max(0, lastAtOrBefore(mem.ts, from));
+    const start = Math.max(0, lastAtOrBefore(src.ts, from));
     const span = Math.max(1, to - from);
     const paths = Array.from({ length: FADE_BUCKETS }, () => new Path2D());
     const used = new Array(FADE_BUCKETS).fill(false);
@@ -555,10 +629,10 @@ function drawTrail(mem, from, to) {
     };
 
     for (let j = start; j <= end; j++) {
-        const cur = mem.state[j], prev = j > start ? mem.state[j - 1] : 0;
+        const cur = src.state[j], prev = j > start ? src.state[j - 1] : 0;
         const connected = j > start && !(cur & BREAK) && (prev & ALIVE) && (prev & ONLINE) && (cur & ONLINE);
         if (!connected) pen = false;
-        if (cur & ONLINE) lineTo(mem.x[j], mem.y[j], mem.ts[j], !connected);
+        if (cur & ONLINE) lineTo(src.x[j], src.y[j], src.ts[j], !connected);
     }
     const now = stateAt(mem, to);
     if (now.x !== undefined && now.alive && now.f > 0) lineTo(now.x, now.y, to, true);
@@ -641,9 +715,27 @@ function stripHeight() { return stripPerPlayer() ? Math.max(28, stripRows.length
 
 function drawStrip() {
     const w = strip.width / dpr(), h = strip.height / dpr();
+    if (!wipe) { sctx.setTransform(dpr(), 0, 0, dpr(), 0, 0); sctx.clearRect(0, 0, w, h); return; }
+
+    if (stripDirty || stripCache.width !== strip.width || stripCache.height !== strip.height) {
+        stripCache.width = strip.width; stripCache.height = strip.height;
+        drawStripBars(stripCache.getContext('2d'), w, h);
+        stripDirty = false;
+    }
+
+    const gutter = stripGutter(), span = Math.max(1, range.to - range.from);
+    sctx.setTransform(1, 0, 0, 1, 0, 0);
+    sctx.clearRect(0, 0, strip.width, strip.height);
+    sctx.drawImage(stripCache, 0, 0);
     sctx.setTransform(dpr(), 0, 0, dpr(), 0, 0);
-    sctx.clearRect(0, 0, w, h);
-    if (!wipe) return;
+    sctx.fillStyle = '#fff';
+    sctx.fillRect(gutter + (t - range.from) / span * (w - gutter) - 1, 0, 2, h);
+}
+
+/* The bars only change with the range, the selection and the layout, so they are drawn once and kept. */
+function drawStripBars(c, w, h) {
+    c.setTransform(dpr(), 0, 0, dpr(), 0, 0);
+    c.clearRect(0, 0, w, h);
     const span = Math.max(1, range.to - range.from);
     const perPlayer = stripPerPlayer(), gutter = stripGutter();
     const X = (ts) => gutter + (ts - range.from) / span * (w - gutter);
@@ -652,30 +744,33 @@ function drawStrip() {
         if (!perPlayer && !mem.visible) return;
         const y = perPlayer ? 6 + row * ROW_HEIGHT : 5;
         if (perPlayer) {
-            sctx.globalAlpha = mem.visible ? 1 : 0.3;
-            sctx.fillStyle = mem.color;
-            sctx.font = '10px sans-serif'; sctx.textBaseline = 'middle';
+            c.globalAlpha = mem.visible ? 1 : 0.3;
+            c.fillStyle = mem.color;
+            c.font = '10px sans-serif'; c.textBaseline = 'middle';
             let label = mem.name;
-            while (label.length > 1 && sctx.measureText(label).width > gutter - 10) label = label.slice(0, -1);
-            sctx.fillText(label === mem.name ? label : label + '…', 2, y + 3);
+            while (label.length > 1 && c.measureText(label).width > gutter - 10) label = label.slice(0, -1);
+            c.fillText(label === mem.name ? label : label + '…', 2, y + 3);
         }
-        sctx.globalAlpha = mem.visible ? 1 : 0.2;
-        sctx.fillStyle = mem.color;
-        for (let j = 0; j < mem.ts.length; j++) {
+        c.fillStyle = mem.color;
+        const first = Math.max(0, lastAtOrBefore(mem.ts, range.from));
+        let lastPx = -1, lastAlpha = -1;
+        for (let j = first; j < mem.ts.length && mem.ts[j] <= range.to; j++) {
             if (!(mem.state[j] & ONLINE)) continue;
             const linked = j + 1 < mem.ts.length && !(mem.state[j + 1] & BREAK);
             const until = linked ? mem.ts[j + 1] : Math.min(mem.ts[j] + STALE_SECONDS, wipe.lastTs);
-            if (until < range.from || mem.ts[j] > range.to) continue;
-            sctx.globalAlpha = (mem.visible ? 1 : 0.2) * ((mem.state[j] & ALIVE) ? 0.9 : 0.3);
-            sctx.fillRect(X(mem.ts[j]), y, Math.max(1, X(until) - X(mem.ts[j])), 5);
+            if (until < range.from) continue;
+            const alpha = (mem.visible ? 1 : 0.2) * ((mem.state[j] & ALIVE) ? 0.9 : 0.3);
+            const x0 = Math.max(gutter, X(mem.ts[j])), x1 = X(until);
+            if (Math.floor(x1) === lastPx && alpha === lastAlpha) continue;      /* same pixel as the last bar */
+            c.globalAlpha = alpha;
+            c.fillRect(x0, y, Math.max(1, x1 - x0), 5);
+            lastPx = Math.floor(x1); lastAlpha = alpha;
         }
-        sctx.globalAlpha = mem.visible ? 1 : 0.2;
-        sctx.fillStyle = '#e53935';
-        for (const ts of mem.deathTs) if (ts >= range.from && ts <= range.to) sctx.fillRect(X(ts) - 1, y - 2, 2, 9);
+        c.globalAlpha = mem.visible ? 1 : 0.2;
+        c.fillStyle = '#e53935';
+        for (const ts of mem.deathTs) if (ts >= range.from && ts <= range.to) c.fillRect(X(ts) - 1, y - 2, 2, 9);
     });
-    sctx.globalAlpha = 1; sctx.textBaseline = 'alphabetic';
-    sctx.fillStyle = '#fff';
-    sctx.fillRect(X(t) - 1, 0, 2, h);
+    c.globalAlpha = 1; c.textBaseline = 'alphabetic';
 }
 
 function seekFromStrip(e) {
@@ -725,6 +820,7 @@ function renderPlayers() {
         mini.appendChild(row);
     }
 
+    stripDirty = true;
     updateSelectionInfo();
     updateStats();
 }
@@ -804,7 +900,8 @@ function frame(now) {
         updateStats();
         if (wipe) {
             $('clock').textContent = fmt(t);
-            history.replaceState(null, '', `#wipe=${wipe.id}&day=${range.key}&t=${Math.round(t)}`);
+            history.replaceState(null, '', range.key === 'saved' && currentSaved ?
+                `#saved=${currentSaved.id}&t=${Math.round(t)}` : `#wipe=${wipe.id}&day=${range.key}&t=${Math.round(t)}`);
         }
     }
     requestAnimationFrame(frame);
@@ -830,7 +927,41 @@ $('play').addEventListener('click', () => {
 $('toStart').addEventListener('click', () => { setPlaying(false); setTime(range.from); });
 $('toEnd').addEventListener('click', () => { setPlaying(false); setTime(range.to); });
 $('allBtn').addEventListener('click', () => { members.forEach((m) => { m.visible = true; }); renderPlayers(); dirty = true; });
-$('wipeSel').addEventListener('change', () => { location.hash = ''; loadWipe(Number($('wipeSel').value)); });
+$('wipeSel').addEventListener('change', () => openSelection(true));
+
+/* Save: keep what is shown now (the whole wipe, a day, or a saved part) under a name. */
+const closeSave = () => $('saveBox').classList.remove('open');
+$('saveBtn').addEventListener('click', () => {
+    if (!wipe) return;
+    const day = days.find((d) => d.key === range.key);
+    const what = range.key === 'all' ? 'the whole wipe' : (day ? day.label : 'this range');
+    $('saveWhat').textContent = `${what} (${fmt(range.from)} → ${fmt(range.to)})`;
+    $('saveName').value = `${(wipe.serverName || '').split('|')[0].trim()} · ${range.key === 'all' ? 'whole wipe' : (day ? day.label : '')}`.slice(0, 60);
+    $('saveError').textContent = '';
+    $('saveBox').classList.add('open');
+    $('saveName').focus(); $('saveName').select();
+});
+$('saveCancel').addEventListener('click', closeSave);
+$('saveName').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('saveOk').click(); else if (e.key === 'Escape') closeSave(); });
+$('saveOk').addEventListener('click', async () => {
+    const name = $('saveName').value.trim();
+    if (!name) { $('saveError').textContent = 'Give it a name.'; return; }
+    const response = await fetch('/api/history/saved', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wipeId: wipe.id, name: name, fromTs: range.from, toTs: range.to })
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) { $('saveError').textContent = result.error || 'Could not save.'; return; }
+    closeSave();
+    loadWipes('s:' + result.id);
+});
+$('deleteSaved').addEventListener('click', async () => {
+    if (!currentSaved) return;
+    if ($('deleteSaved').textContent !== 'Really delete?') { $('deleteSaved').textContent = 'Really delete?'; return; }
+    const wipeId = currentSaved.wipeId;
+    await fetch('/api/history/saved/' + currentSaved.id, { method: 'DELETE' });
+    loadWipes('w:' + wipeId);
+});
 $('trail').addEventListener('change', () => { dirty = true; });
 $('wide').addEventListener('click', () => setWide(!wide));
 const showAll = () => { members.forEach((m) => { m.visible = true; }); renderPlayers(); dirty = true; };

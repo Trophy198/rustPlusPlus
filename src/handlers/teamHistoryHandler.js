@@ -29,6 +29,7 @@ const MAX_CONSECUTIVE_FAILURES = 5;
 const HEARTBEAT_SECONDS = 5 * 60;   /* Online members get a point at least this often, even when standing still */
 const GAP_SECONDS = 2 * 60;         /* No poll for this long: the bot was not watching, start new track segments */
 const TOUCH_SECONDS = 60;
+const MIN_SPARE_TOKENS = 8;         /* Skip a position poll rather than slow down commands when requests run low */
 
 /* `${guildId}|${serverId}` -> { wipeTime, wipeId, lastPollTs, lastTouchTs, mapSaved, members, names } */
 const sessions = new Map();
@@ -201,4 +202,40 @@ function record(rustplus, info, teamInfo) {
     }
 }
 
-module.exports = { record, collect, monumentLabels, HEARTBEAT_SECONDS, GAP_SECONDS };
+/*
+    Position-only polling between the main polls (which also record), for smoother tracks. One
+    getTeamInfo request per interval; skipped while the previous one is still running, while the
+    connection is not ready, or when the request budget is low.
+*/
+async function pollPositions(rustplus) {
+    if (rustplus.teamHistoryBusy || !rustplus.isOperational || !rustplus.info) return;
+    if (rustplus.tokens < MIN_SPARE_TOKENS) return;
+
+    rustplus.teamHistoryBusy = true;
+    try {
+        const response = await rustplus.getTeamInfoAsync(5000);
+        if (response && response.teamInfo) record(rustplus, rustplus.info, response.teamInfo);
+    }
+    catch (e) { /* the main poll reports connection problems */ }
+    finally {
+        rustplus.teamHistoryBusy = false;
+    }
+}
+
+function start(rustplus) {
+    stop(rustplus);
+
+    const interval = Number(Config.general.teamHistoryIntervalMs);
+    if (!Config.general.teamHistoryEnabled || !(interval >= 500)) return;
+    if (interval >= Number(Config.general.pollingIntervalMs)) return;       /* the main poll is already as fast */
+
+    rustplus.teamHistoryTaskId = setInterval(pollPositions, interval, rustplus);
+}
+
+function stop(rustplus) {
+    if (rustplus.teamHistoryTaskId) clearInterval(rustplus.teamHistoryTaskId);
+    rustplus.teamHistoryTaskId = 0;
+    rustplus.teamHistoryBusy = false;
+}
+
+module.exports = { record, collect, monumentLabels, start, stop, pollPositions, HEARTBEAT_SECONDS, GAP_SECONDS };

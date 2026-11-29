@@ -25,6 +25,8 @@ const Scrape = require('./scrape.js');
 const WebAuth = require('./webAuth.js');
 
 const AUTH_MODE = Config.web && Config.web.auth === 'always' ? 'always' : 'auto';
+const MAX_SAVED_PER_GUILD = 100;
+const MAX_SAVED_NAME_LENGTH = 60;
 
 const PUBLIC_DIR = Path.join(__dirname, '..', 'web', 'public');
 const MAPS_DIR = Path.join(__dirname, '..', '..', 'maps');
@@ -143,6 +145,20 @@ function handleHistoryRequest(req, res, url, access) {
     try {
         if (url === '/api/history/wipes') {
             return sendJson(req, res, 200, storage.listWipes().filter((w) => WebAuth.canSee(access, w.guildId)));
+        }
+
+        if (url === '/api/history/saved') {
+            if (req.method === 'POST') return handleSave(req, res, storage, access);
+            return sendJson(req, res, 200, storage.listSaved().filter((saved) => WebAuth.canSee(access, saved.guildId)));
+        }
+
+        const savedMatch = url.match(/^\/api\/history\/saved\/(\d+)$/);
+        if (savedMatch) {
+            const saved = storage.getSaved(Number(savedMatch[1]));
+            if (!saved || !WebAuth.canSee(access, saved.guildId)) return sendJson(req, res, 404, { error: 'Not found.' });
+            if (req.method !== 'DELETE') return sendJson(req, res, 200, saved);
+            storage.deleteSaved(saved.id);
+            return sendJson(req, res, 200, { deleted: saved.id });
         }
 
         const mapMatch = url.match(/^\/map\/history\/(\d+)$/);
@@ -310,6 +326,37 @@ function dropSessions(guildId) {
     for (const ws of wss.clients) {
         if (ws._access && !ws._access.all && ws._access.guilds.has(`${guildId}`)) ws.close(4401, 'login required');
     }
+}
+
+/* Keep a named part of a wipe: POST { wipeId, name, fromTs, toTs } as JSON. */
+function handleSave(req, res, storage, access) {
+    let body = '';
+    req.on('data', (chunk) => {
+        body += chunk;
+        if (body.length > 4096) req.destroy();
+    });
+    req.on('end', () => {
+        try {
+            const input = JSON.parse(body);
+            const wipe = storage.getWipe(Number(input.wipeId));
+            if (!wipe || !WebAuth.canSee(access, wipe.guildId)) return sendJson(req, res, 404, { error: 'Not found.' });
+
+            const name = `${input.name || ''}`.trim().slice(0, MAX_SAVED_NAME_LENGTH);
+            const fromTs = Math.max(wipe.firstTs, Math.floor(Number(input.fromTs)));
+            const toTs = Math.min(wipe.lastTs, Math.ceil(Number(input.toTs)));
+            if (!name) return sendJson(req, res, 400, { error: 'Give it a name.' });
+            if (!(toTs > fromTs)) return sendJson(req, res, 400, { error: 'Nothing to save in that range.' });
+            if (storage.countSaved(wipe.guildId) >= MAX_SAVED_PER_GUILD) {
+                return sendJson(req, res, 400, { error: `Only ${MAX_SAVED_PER_GUILD} recordings can be saved. Delete one first.` });
+            }
+
+            const id = storage.addSaved(wipe.id, name, fromTs, toTs);
+            return sendJson(req, res, 200, storage.getSaved(id));
+        }
+        catch (e) {
+            return sendJson(req, res, 400, { error: 'Could not save.' });
+        }
+    });
 }
 
 /* Steam profile pictures for the members of a wipe. Looked up once per steamId, then kept in the database. */

@@ -27,7 +27,9 @@ module.exports = {
         teamHistoryEnabled: process.env.RPP_TEAM_HISTORY !== 'false', /* Record team member positions (data/teamHistory.sqlite) */
         teamHistoryMinDistance: Number(process.env.RPP_TEAM_HISTORY_MIN_DISTANCE) || 3, /* Meters a member must move before a new point is stored */
         teamHistoryRetentionDays: process.env.RPP_TEAM_HISTORY_RETENTION_DAYS !== undefined ?
-            Number(process.env.RPP_TEAM_HISTORY_RETENTION_DAYS) : 45, /* Wipes idle for longer are deleted, 0 keeps everything */
+            Number(process.env.RPP_TEAM_HISTORY_RETENTION_DAYS) : 30, /* Wipes idle for longer are deleted (saved ones are kept), 0 keeps everything */
+        teamHistoryIntervalMs: process.env.RPP_TEAM_HISTORY_INTERVAL !== undefined ?
+            Number(process.env.RPP_TEAM_HISTORY_INTERVAL) : 2000, /* Extra position-only poll between the main polls, 0 turns it off */
     },
     web: {
         enabled: process.env.RPP_WEB_ENABLED !== 'false', /* Live map Web UI (default on) */

@@ -22,6 +22,7 @@ const DiscordMessages = require('../discordTools/discordMessages.js');
 const Info = require('../structures/Info');
 const Map = require('../structures/Map');
 const PollingHandler = require('../handlers/pollingHandler.js');
+const TeamHistoryHandler = require('../handlers/teamHistoryHandler.js');
 
 module.exports = {
     name: 'connected',
@@ -109,6 +110,7 @@ module.exports = {
         rustplus.restorePersistentRuntimeState();
         rustplus.persistMapMarkersRuntimeState();
         rustplus.pollingTaskId = setInterval(PollingHandler.pollingHandler, client.pollingIntervalMs, rustplus, client);
+        TeamHistoryHandler.start(rustplus);
         rustplus.isOperational = true;
 
         rustplus.updateLeaderRustPlusLiteInstance();

@@ -24,7 +24,7 @@ const getTeamHistoryStorage = require(Path.join(ROOT, 'src/util/getTeamHistorySt
 const { collect } = require(Path.join(ROOT, 'src/handlers/teamHistoryHandler.js'));
 const WebServer = require(Path.join(ROOT, 'src/util/webServer.js'));
 
-const MAP_SIZE = 4500, POLL = 10, DAYS = 3, RUN_SPEED = 5.5;
+const MAP_SIZE = 4500, POLL = 2, DAYS = 3, RUN_SPEED = 5.5;
 const PLACES = [[3894, 1060], [1976, 2899], [3534, 3173], [2899, 1832], [1255, 627], [2394, 2322], [1096, 2755],
     [844, 4053], [2394, 1399], [3822, 4197]];
 const BASE = [1601, 3692];
@@ -79,13 +79,13 @@ function stepAgent(agent, ts) {
         const dx = step.to[0] - agent.x, dy = step.to[1] - agent.y, d = Math.hypot(dx, dy), stride = RUN_SPEED * POLL;
         if (d <= stride) { agent.x = step.to[0]; agent.y = step.to[1]; agent.plan.shift(); }
         else {
-            const wobble = between(-0.35, 0.35), a = Math.atan2(dy, dx) + wobble;
+            const wobble = between(-0.25, 0.25), a = Math.atan2(dy, dx) + wobble;
             agent.x += Math.cos(a) * stride; agent.y += Math.sin(a) * stride;
         }
     }
     else if (step.kind === 'roam') {
         if (!step.until) step.until = ts + step.minutes * 60;
-        if (rnd() < 0.5) { agent.x += between(-25, 25); agent.y += between(-25, 25); }
+        if (rnd() < 0.1) { agent.x += between(-25, 25); agent.y += between(-25, 25); }
         if (ts >= step.until) agent.plan.shift();
     }
     else if (step.kind === 'die') {

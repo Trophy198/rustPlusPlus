@@ -31,28 +31,35 @@ catch (e) {
 
 const DATABASE_FILE_NAME = 'teamHistory.sqlite';
 
+const MAPS_DIRECTORY_NAME = 'teamHistoryMaps';
+
 const STATE_ALIVE = 1;
 const STATE_ONLINE = 2;
+const STATE_BREAK = 4; /* Nothing is known between the previous point and this one */
 
 /*
     Team member positions over time, one "wipe" (guild + server + wipe time) at a time.
 
     Timestamps are unix seconds. Positions are world coordinates as reported by Rust+ (0..mapSize).
-    Only changes are stored (see teamHistoryHandler.js), so consecutive points of the same player
-    can be far apart in time: the player did not move, or was dead/offline, in between.
+    Only changes are stored (see teamHistoryHandler.js), plus a heartbeat for online members. A point
+    flagged "brk" starts a new track segment: the bot was not watching this member before it (bot
+    restart, lost connection, or the member was not in the team).
+
+    The clean map image of each wipe is copied to data/teamHistoryMaps/<wipeId>.png, because the bot
+    only keeps the map of the server it is currently connected to.
 */
 class TeamHistoryStorage {
     constructor(options = {}) {
-        this.dataPath = options.dataPath ?? Path.join(__dirname, '..', '..', 'data');
+        this.dataPath = options.dataPath ?? process.env.RPP_TEAM_HISTORY_DIR ??
+            Path.join(__dirname, '..', '..', 'data');
         this.databasePath = options.databasePath ?? Path.join(this.dataPath, DATABASE_FILE_NAME);
+        this.mapsPath = Path.join(this.dataPath, MAPS_DIRECTORY_NAME);
 
         if (DatabaseSync === null) {
             throw new Error('node:sqlite is unavailable. Team history requires Node.js 22+.');
         }
 
-        if (!Fs.existsSync(this.dataPath)) {
-            Fs.mkdirSync(this.dataPath, { recursive: true });
-        }
+        Fs.mkdirSync(this.mapsPath, { recursive: true });
 
         this.db = new DatabaseSync(this.databasePath);
         this.prepareDatabase();
@@ -78,6 +85,9 @@ class TeamHistoryStorage {
                 wipe_time INTEGER NOT NULL,
                 server_name TEXT,
                 map_size INTEGER,
+                map_width INTEGER,
+                map_height INTEGER,
+                ocean_margin INTEGER,
                 first_ts INTEGER NOT NULL,
                 last_ts INTEGER NOT NULL,
                 UNIQUE (guild_id, server_id, wipe_time)
@@ -97,6 +107,7 @@ class TeamHistoryStorage {
                 wipe_id INTEGER NOT NULL,
                 steam_id TEXT NOT NULL,
                 name TEXT NOT NULL,
+                avatar TEXT,
                 PRIMARY KEY (wipe_id, steam_id)
             );
         `);
@@ -115,6 +126,13 @@ class TeamHistoryStorage {
                 SELECT id FROM team_wipe WHERE guild_id = ? AND server_id = ? AND wipe_time = ?
             `),
             touchWipe: this.db.prepare(`UPDATE team_wipe SET last_ts = ? WHERE id = ?`),
+            setWipeMap: this.db.prepare(`
+                UPDATE team_wipe SET map_width = ?, map_height = ?, ocean_margin = ?, map_size = ? WHERE id = ?
+            `),
+            setAvatar: this.db.prepare(`UPDATE team_member SET avatar = ? WHERE wipe_id = ? AND steam_id = ?`),
+            findAvatar: this.db.prepare(`
+                SELECT avatar FROM team_member WHERE steam_id = ? AND avatar IS NOT NULL LIMIT 1
+            `),
             insertPosition: this.db.prepare(`
                 INSERT INTO team_position (wipe_id, ts, steam_id, x, y, state) VALUES (?, ?, ?, ?, ?, ?)
             `),
@@ -123,18 +141,21 @@ class TeamHistoryStorage {
                 ON CONFLICT(wipe_id, steam_id) DO UPDATE SET name = excluded.name
             `),
             listWipes: this.db.prepare(`
-                SELECT w.id, w.server_id AS serverId, w.wipe_time AS wipeTime, w.server_name AS serverName,
-                    w.map_size AS mapSize, w.first_ts AS firstTs, w.last_ts AS lastTs,
+                SELECT w.id, w.guild_id AS guildId, w.server_id AS serverId, w.wipe_time AS wipeTime,
+                    w.server_name AS serverName, w.map_size AS mapSize, w.map_width AS mapWidth,
+                    w.map_height AS mapHeight, w.ocean_margin AS oceanMargin,
+                    w.first_ts AS firstTs, w.last_ts AS lastTs,
                     (SELECT COUNT(*) FROM team_position p WHERE p.wipe_id = w.id) AS points
-                FROM team_wipe w WHERE w.guild_id = ? ORDER BY w.last_ts DESC
+                FROM team_wipe w ORDER BY w.last_ts DESC
             `),
             getWipe: this.db.prepare(`
                 SELECT id, guild_id AS guildId, server_id AS serverId, wipe_time AS wipeTime,
-                    server_name AS serverName, map_size AS mapSize, first_ts AS firstTs, last_ts AS lastTs
+                    server_name AS serverName, map_size AS mapSize, map_width AS mapWidth,
+                    map_height AS mapHeight, ocean_margin AS oceanMargin, first_ts AS firstTs, last_ts AS lastTs
                 FROM team_wipe WHERE id = ?
             `),
             listMembers: this.db.prepare(`
-                SELECT steam_id AS steamId, name FROM team_member WHERE wipe_id = ?
+                SELECT steam_id AS steamId, name, avatar FROM team_member WHERE wipe_id = ?
             `),
             listPositions: this.db.prepare(`
                 SELECT ts, steam_id AS steamId, x, y, state FROM team_position
@@ -146,6 +167,7 @@ class TeamHistoryStorage {
             deleteOldMembers: this.db.prepare(`
                 DELETE FROM team_member WHERE wipe_id IN (SELECT id FROM team_wipe WHERE last_ts < ?)
             `),
+            listOldWipes: this.db.prepare(`SELECT id FROM team_wipe WHERE last_ts < ?`),
             deleteOldWipes: this.db.prepare(`DELETE FROM team_wipe WHERE last_ts < ?`)
         };
     }
@@ -157,14 +179,33 @@ class TeamHistoryStorage {
         return this.statements.getWipeId.get(`${guildId}`, `${serverId}`, wipeTime).id;
     }
 
-    /* points: [{ ts, steamId, x, y, alive, online }], members: [{ steamId, name }] (only new/renamed ones). */
+    mapPath(wipeId) {
+        return Path.join(this.mapsPath, `${Number(wipeId)}.png`);
+    }
+
+    hasMap(wipeId) {
+        return Fs.existsSync(this.mapPath(wipeId));
+    }
+
+    /* Keep a copy of the wipe's clean map image together with what is needed to place points on it. */
+    saveMap(wipeId, sourceImagePath, width, height, oceanMargin, mapSize) {
+        Fs.copyFileSync(sourceImagePath, this.mapPath(wipeId));
+        this.statements.setWipeMap.run(width, height, oceanMargin, mapSize, wipeId);
+    }
+
+    touch(wipeId, ts) {
+        this.statements.touchWipe.run(ts, wipeId);
+    }
+
+    /* points: [{ ts, steamId, x, y, alive, online, brk }], members: [{ steamId, name }] (only new/renamed ones). */
     write(wipeId, ts, points, members = []) {
         if (points.length === 0 && members.length === 0) return;
 
         this.db.exec('BEGIN');
         try {
             for (const point of points) {
-                const state = (point.alive ? STATE_ALIVE : 0) | (point.online ? STATE_ONLINE : 0);
+                const state = (point.alive ? STATE_ALIVE : 0) | (point.online ? STATE_ONLINE : 0) |
+                    (point.brk ? STATE_BREAK : 0);
                 this.statements.insertPosition.run(wipeId, point.ts, point.steamId, point.x, point.y, state);
             }
             for (const member of members) {
@@ -179,17 +220,46 @@ class TeamHistoryStorage {
         }
     }
 
-    listWipes(guildId) {
-        return this.statements.listWipes.all(`${guildId}`);
+    listWipes() {
+        return this.statements.listWipes.all().map((wipe) => ({ ...wipe, hasMap: this.hasMap(wipe.id) }));
     }
 
     getWipe(wipeId) {
         const wipe = this.statements.getWipe.get(wipeId);
-        return wipe === undefined ? null : wipe;
+        return wipe === undefined ? null : { ...wipe, hasMap: this.hasMap(wipe.id) };
     }
 
     listMembers(wipeId) {
-        return this.statements.listMembers.all(wipeId);
+        return this.statements.listMembers.all(wipeId).map((member) => ({ ...member }));
+    }
+
+    /* Avatar already known for this steamId in any wipe, or null. */
+    findAvatar(steamId) {
+        const row = this.statements.findAvatar.get(`${steamId}`);
+        return row === undefined ? null : row.avatar;
+    }
+
+    setAvatar(wipeId, steamId, avatar) {
+        this.statements.setAvatar.run(avatar, wipeId, `${steamId}`);
+    }
+
+    /*
+        Whole wipe as parallel arrays per member, sorted by time: { steamId: { ts, x, y, state } }.
+        state bits: 1 alive, 2 online, 4 break. Positions are rounded to 0.1 m to keep the payload small.
+    */
+    loadTracks(wipeId) {
+        const tracks = {};
+        for (const row of this.statements.listPositions.iterate(wipeId, 0, Number.MAX_SAFE_INTEGER)) {
+            let track = tracks[row.steamId];
+            if (track === undefined) {
+                track = tracks[row.steamId] = { ts: [], x: [], y: [], state: [] };
+            }
+            track.ts.push(row.ts);
+            track.x.push(Math.round(row.x * 10) / 10);
+            track.y.push(Math.round(row.y * 10) / 10);
+            track.state.push(row.state);
+        }
+        return tracks;
     }
 
     listPositions(wipeId, fromTs = 0, toTs = Number.MAX_SAFE_INTEGER) {
@@ -199,12 +269,16 @@ class TeamHistoryStorage {
             x: row.x,
             y: row.y,
             alive: (row.state & STATE_ALIVE) !== 0,
-            online: (row.state & STATE_ONLINE) !== 0
+            online: (row.state & STATE_ONLINE) !== 0,
+            brk: (row.state & STATE_BREAK) !== 0
         }));
     }
 
     /* Removes wipes that have had no activity since olderThanTs. Returns the number of wipes removed. */
     prune(olderThanTs) {
+        for (const wipe of this.statements.listOldWipes.all(olderThanTs)) {
+            Fs.rmSync(this.mapPath(wipe.id), { force: true });
+        }
         this.statements.deleteOldPositions.run(olderThanTs);
         this.statements.deleteOldMembers.run(olderThanTs);
         return Number(this.statements.deleteOldWipes.run(olderThanTs).changes);

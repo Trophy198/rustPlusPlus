@@ -1,0 +1,709 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>rustplusplus · Team Timeline</title>
+<style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+        margin: 0; background: #12100e; color: #e6e1d8;
+        font: 14px/1.4 -apple-system, Segoe UI, Roboto, sans-serif;
+        display: flex; flex-direction: column; height: 100vh; overflow: hidden;
+    }
+    header {
+        display: flex; align-items: center; gap: 14px; padding: 8px 14px;
+        background: #1b1815; border-bottom: 1px solid #2c2823; flex: 0 0 auto;
+    }
+    header b { color: #cd412b; }
+    header .sep { color: #4a453d; }
+    header a { color: #8a8377; text-decoration: none; }
+    header a:hover { color: #e6e1d8; }
+    #status { margin-left: auto; font-size: 12px; color: #8a8377; }
+    select, button {
+        background: #26221d; color: #e6e1d8; border: 1px solid #3a352e; border-radius: 5px;
+        padding: 4px 8px; font: inherit; font-size: 13px;
+    }
+    button { cursor: pointer; }
+    button:hover { background: #332e27; }
+    #main { flex: 1 1 auto; display: flex; min-height: 0; }
+    #side {
+        flex: 0 0 236px; background: #171411; border-right: 1px solid #2c2823;
+        display: flex; flex-direction: column; min-height: 0;
+    }
+    #sideHead { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid #2c2823; }
+    #sideHead span { font-size: 12px; color: #8a8377; }
+    #sideHead button { margin-left: auto; }
+    #players { overflow-y: auto; flex: 1 1 auto; }
+    .player {
+        display: flex; align-items: center; gap: 10px; padding: 8px 12px; cursor: pointer;
+        border-left: 3px solid transparent; user-select: none;
+    }
+    .player:hover { background: #1f1b17; }
+    .player.off { opacity: .35; }
+    .player .pic {
+        width: 34px; height: 34px; border-radius: 50%; flex: 0 0 auto; background: #26221d center/cover;
+        display: flex; align-items: center; justify-content: center; font-weight: 600; font-size: 14px;
+    }
+    .player .name { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .player .sub { font-size: 11px; color: #8a8377; white-space: nowrap; }
+    .player .txt { min-width: 0; }
+    #hint { padding: 8px 12px; font-size: 11px; color: #6b655b; border-top: 1px solid #2c2823; }
+    #wrap { flex: 1 1 auto; position: relative; min-width: 0; background: #0d0b0a; }
+    #map { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
+    #empty {
+        position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+        text-align: center; color: #8a8377; padding: 24px; pointer-events: none;
+    }
+    #bar { flex: 0 0 auto; background: #1b1815; border-top: 1px solid #2c2823; padding: 8px 14px 10px; }
+    #controls { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
+    #controls label { font-size: 12px; color: #8a8377; display: flex; align-items: center; gap: 5px; }
+    #play { width: 64px; }
+    #clock { font-variant-numeric: tabular-nums; font-size: 14px; min-width: 190px; }
+    #range { margin-left: auto; font-size: 11px; color: #6b655b; font-variant-numeric: tabular-nums; }
+    #days { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
+    #days button { font-size: 12px; padding: 3px 10px; color: #b9b2a5; }
+    #days button.on { background: #cd412b; border-color: #cd412b; color: #fff; }
+    #play, #toStart, #toEnd { min-width: 0; }
+    #strip { width: 100%; display: block; cursor: pointer; border-radius: 4px; background: #14110f; }
+</style>
+</head>
+<body>
+<header>
+    <b>rustplusplus</b><span class="sep">·</span> Team Timeline
+    <select id="wipeSel" title="Server and wipe"></select>
+    <a href="/">Live Map</a>
+    <span id="status"></span>
+</header>
+<div id="main">
+    <div id="side">
+        <div id="sideHead"><span id="selInfo">All players</span><button id="allBtn">Show all</button></div>
+        <div id="players"></div>
+        <div id="hint">Click a player to view only them. Shift-click to add or remove. Scroll to zoom, drag to pan, double-click to reset.</div>
+    </div>
+    <div id="wrap">
+        <canvas id="map"></canvas>
+        <div id="empty"></div>
+    </div>
+</div>
+<div id="bar">
+    <div id="controls">
+        <button id="toStart" title="Jump to the start">|◀</button>
+        <button id="play">Play</button>
+        <button id="toEnd" title="Jump to the end">▶|</button>
+        <span id="clock">–</span>
+        <label>Speed
+            <select id="speed">
+                <option value="10">10x</option><option value="60">60x</option><option value="300" selected>300x</option>
+                <option value="900">900x</option><option value="3600">3600x</option>
+            </select>
+        </label>
+        <label>Trail
+            <select id="trail">
+                <option value="120">2 min</option><option value="600">10 min</option><option value="3600" selected>1 hour</option>
+                <option value="21600">6 hours</option><option value="0">Everything shown</option>
+            </select>
+        </label>
+        <label><input type="checkbox" id="skipIdle" checked /> Skip time with nobody online</label>
+        <label><input type="checkbox" id="follow" /> Follow selected</label>
+        <span id="range"></span>
+    </div>
+    <div id="days"></div>
+    <canvas id="strip" height="60"></canvas>
+</div>
+
+<script>
+const COLORS = ['#ff5d5d', '#4dd0ff', '#ffd24d', '#7dff7a', '#c58bff', '#ff9a3d', '#4dffd2', '#ff7ac8', '#9fb4ff', '#d6ff4d'];
+const ALIVE = 1, ONLINE = 2, BREAK = 4;
+const DAY_STARTS_AT_HOUR = 6;   /* a "play day" runs 06:00 -> 06:00, so a night session is not split at midnight */
+const STALE_SECONDS = 330;   /* no point for longer than the recorder's heartbeat: position unknown */
+const FADE_BUCKETS = 8;
+
+const $ = (id) => document.getElementById(id);
+const canvas = $('map'), ctx = canvas.getContext('2d');
+const strip = $('strip'), sctx = strip.getContext('2d');
+const mapImg = new Image();
+
+let wipe = null, members = [], t = 0, playing = false, lastFrame = 0, dirty = true, mapReady = false;
+let activeTs = [];                         /* sorted timestamps at which somebody is online */
+let days = [];                             /* [{ key, label, from, to }] play days with activity */
+const range = { from: 0, to: 0, key: 'all' };   /* the part of the wipe currently shown */
+const view = { scale: 1, x: 0, y: 0, fit: 1 };
+const dpr = () => window.devicePixelRatio || 1;
+
+function fmt(ts, withDay = true) {
+    const d = new Date(ts * 1000);
+    const p = (n) => String(n).padStart(2, '0');
+    const time = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+    if (!withDay) return time;
+    return `${d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}  ${time}`;
+}
+
+/* index of the last element <= value, or -1 */
+function lastAtOrBefore(arr, value) {
+    let lo = 0, hi = arr.length - 1, ans = -1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (arr[mid] <= value) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    return ans;
+}
+
+/* ---------- data ---------- */
+
+async function loadWipes() {
+    const wipes = await (await fetch('/api/history/wipes')).json();
+    const sel = $('wipeSel');
+    sel.innerHTML = '';
+    for (const w of wipes) {
+        const o = document.createElement('option');
+        const wiped = w.wipeTime ? new Date(w.wipeTime * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '?';
+        o.value = w.id;
+        o.textContent = `${w.serverName || w.serverId} · wiped ${wiped}`;
+        sel.appendChild(o);
+    }
+    if (wipes.length === 0) {
+        showEmpty('No team history recorded yet. It starts as soon as the bot is connected to a server.');
+        return;
+    }
+    const wanted = Number(new URLSearchParams(location.hash.slice(1)).get('wipe'));
+    if (wipes.some((w) => w.id === wanted)) sel.value = wanted;
+    loadWipe(Number(sel.value));
+}
+
+async function loadWipe(id) {
+    setPlaying(false);
+    $('status').textContent = 'loading…';
+    const data = await (await fetch('/api/history/wipe/' + id)).json();
+    wipe = data.wipe;
+
+    members = data.members.filter((m) => data.tracks[m.steamId]).map((m) => ({ ...m, ...data.tracks[m.steamId] }));
+    members.sort((a, b) => a.ts[0] - b.ts[0] || a.name.localeCompare(b.name));
+
+    const stamps = new Set();
+    members.forEach((m, i) => {
+        m.color = COLORS[i % COLORS.length];
+        m.visible = true;
+        m.img = null;
+        m.deathTs = [];
+        m.dist = new Float64Array(m.ts.length);
+        m.onlineSecs = new Float64Array(m.ts.length);
+        for (let j = 0; j < m.ts.length; j++) {
+            if (m.state[j] & ONLINE) stamps.add(m.ts[j]);
+            if (j === 0) continue;
+            const a = m.state[j - 1], b = m.state[j], linked = !(b & BREAK);
+            if (linked && (a & ALIVE) && !(b & ALIVE)) m.deathTs.push(m.ts[j]);
+            const moving = linked && (a & ALIVE) && (a & ONLINE) && (b & ONLINE);
+            m.dist[j] = m.dist[j - 1] + (moving ? Math.hypot(m.x[j] - m.x[j - 1], m.y[j] - m.y[j - 1]) : 0);
+            m.onlineSecs[j] = m.onlineSecs[j - 1] + (linked && (a & ONLINE) ? m.ts[j] - m.ts[j - 1] : 0);
+        }
+        if (m.avatar) setAvatar(m, m.avatar);
+    });
+    activeTs = [...stamps].sort((a, b) => a - b);
+
+    buildDays();
+    const params = new URLSearchParams(location.hash.slice(1));
+    setRange(params.get('day') || 'all', Number(params.get('t')));
+
+    mapReady = false;
+    if (wipe.hasMap) {
+        mapImg.onload = () => { mapReady = true; fitView(); dirty = true; };
+        mapImg.src = '/map/history/' + wipe.id;
+    }
+    fitView();
+    renderPlayers();
+    $('status').textContent = `${members.length} players · ${data.wipe ? Object.values(data.tracks).reduce((n, tr) => n + tr.ts.length, 0) : 0} points`;
+    showEmpty(members.length === 0 ? 'This wipe has no recorded positions yet.' : '');
+    dirty = true;
+
+    fetch(`/api/history/wipe/${id}/avatars`).then((r) => r.json()).then((avatars) => {
+        if (!wipe || wipe.id !== id) return;
+        for (const m of members) if (avatars[m.steamId] && !m.img) setAvatar(m, avatars[m.steamId]);
+    }).catch(() => { /* avatars are optional */ });
+}
+
+/* Split the wipe into play days (only the ones somebody was online), each trimmed to its activity. */
+function buildDays() {
+    const byKey = new Map();
+    for (const ts of activeTs) {
+        const d = new Date((ts - DAY_STARTS_AT_HOUR * 3600) * 1000);
+        const key = `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+        let day = byKey.get(key);
+        if (!day) {
+            day = { key: key, from: ts, to: ts,
+                label: d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }) };
+            byKey.set(key, day);
+        }
+        day.to = ts;
+    }
+    days = [...byKey.values()];
+    for (const day of days) {
+        day.from = Math.max(wipe.firstTs, day.from - 60);
+        day.to = Math.min(wipe.lastTs, day.to + STALE_SECONDS);
+    }
+
+    const box = $('days');
+    box.innerHTML = '';
+    const add = (key, label) => {
+        const b = document.createElement('button');
+        b.textContent = label; b.dataset.key = key;
+        b.addEventListener('click', () => setRange(key));
+        box.appendChild(b);
+    };
+    add('all', 'Whole wipe');
+    days.forEach((day, i) => add(day.key, `Day ${i + 1} · ${day.label}`));
+    box.style.display = days.length > 1 ? 'flex' : 'none';
+}
+
+function setRange(key, wantedT) {
+    const day = days.find((d) => d.key === key);
+    range.key = day ? day.key : 'all';
+    range.from = day ? day.from : wipe.firstTs;
+    range.to = day ? day.to : wipe.lastTs;
+    for (const b of $('days').children) b.classList.toggle('on', b.dataset.key === range.key);
+    $('range').textContent = `${fmt(range.from)}  →  ${fmt(range.to)}`;
+    setPlaying(false);
+    const first = activeTs[lastAtOrBefore(activeTs, range.from - 1) + 1];
+    t = (wantedT >= range.from && wantedT <= range.to) ? wantedT :
+        (first !== undefined && first <= range.to ? first : range.from);
+    dirty = true;
+}
+
+/* Value of a cumulative per-point array (distance, online time) at time ts. */
+function cumAt(mem, arr, ts) {
+    const i = lastAtOrBefore(mem.ts, ts);
+    if (i < 0) return 0;
+    if (i + 1 >= mem.ts.length || (mem.state[i + 1] & BREAK)) return arr[i];
+    return arr[i] + (arr[i + 1] - arr[i]) * (ts - mem.ts[i]) / (mem.ts[i + 1] - mem.ts[i] || 1);
+}
+
+function setAvatar(m, url) {
+    const img = new Image();
+    img.onload = () => { m.img = img; renderPlayers(); dirty = true; };
+    img.src = url;
+    m.avatar = url;
+}
+
+function showEmpty(text) {
+    $('empty').textContent = text;
+    $('empty').style.display = text ? 'flex' : 'none';
+}
+
+/* Where a member is at time ts: { x, y, alive } or null with a reason (offline / unknown). */
+function stateAt(m, ts) {
+    const i = lastAtOrBefore(m.ts, ts);
+    if (i < 0) return { status: 'not here yet' };
+    const a = m.state[i];
+    if (!(a & ONLINE)) return { status: 'offline', i: i };
+
+    const next = i + 1 < m.ts.length && !(m.state[i + 1] & BREAK) ? i + 1 : -1;
+    if (next < 0) {
+        if (ts - m.ts[i] > STALE_SECONDS) return { status: 'no data', i: i };
+        return { x: m.x[i], y: m.y[i], alive: !!(a & ALIVE), i: i, f: 0 };
+    }
+    if ((a & ALIVE) && (m.state[next] & ONLINE)) {
+        const f = (ts - m.ts[i]) / (m.ts[next] - m.ts[i] || 1);
+        return { x: m.x[i] + (m.x[next] - m.x[i]) * f, y: m.y[i] + (m.y[next] - m.y[i]) * f, alive: true, i: i, f: f };
+    }
+    return { x: m.x[i], y: m.y[i], alive: !!(a & ALIVE), i: i, f: 0 };
+}
+
+/* ---------- view ---------- */
+
+function meta() {
+    const size = (wipe && wipe.mapSize) || 4500;
+    if (wipe && wipe.hasMap && wipe.mapWidth) {
+        return { width: wipe.mapWidth, height: wipe.mapHeight, margin: wipe.oceanMargin || 0, size: size };
+    }
+    return { width: 2000, height: 2000, margin: 0, size: size };
+}
+
+function worldToImg(x, y) {
+    const m = meta();
+    return [x * ((m.width - 2 * m.margin) / m.size) + m.margin,
+        m.height - (y * ((m.height - 2 * m.margin) / m.size) + m.margin)];
+}
+
+function worldToScreen(x, y) {
+    const [ix, iy] = worldToImg(x, y);
+    return [ix * view.scale + view.x, iy * view.scale + view.y];
+}
+
+function resizeCanvas() {
+    const r = canvas.getBoundingClientRect();
+    canvas.width = Math.round(r.width * dpr());
+    canvas.height = Math.round(r.height * dpr());
+    const sr = strip.getBoundingClientRect();
+    strip.width = Math.round(sr.width * dpr());
+    strip.height = Math.round(stripHeight() * dpr());
+    strip.style.height = stripHeight() + 'px';
+}
+
+function fitView() {
+    resizeCanvas();
+    const m = meta(), w = canvas.width / dpr(), h = canvas.height / dpr();
+    view.fit = Math.min(w / m.width, h / m.height);
+    view.scale = view.fit;
+    view.x = (w - m.width * view.scale) / 2;
+    view.y = (h - m.height * view.scale) / 2;
+    dirty = true;
+}
+
+function clampView() {
+    const m = meta(), w = canvas.width / dpr(), h = canvas.height / dpr();
+    view.scale = Math.min(view.fit * 16, Math.max(view.fit, view.scale));
+    const mw = m.width * view.scale, mh = m.height * view.scale;
+    view.x = mw <= w ? (w - mw) / 2 : Math.min(0, Math.max(w - mw, view.x));
+    view.y = mh <= h ? (h - mh) / 2 : Math.min(0, Math.max(h - mh, view.y));
+}
+
+/* ---------- drawing ---------- */
+
+function draw() {
+    const w = canvas.width / dpr(), h = canvas.height / dpr();
+    ctx.setTransform(dpr(), 0, 0, dpr(), 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    if (!wipe) return;
+
+    const m = meta();
+    if (mapReady) {
+        ctx.drawImage(mapImg, view.x, view.y, m.width * view.scale, m.height * view.scale);
+        ctx.fillStyle = 'rgba(8,7,6,.38)';          /* dim the map so the trails read clearly */
+        ctx.fillRect(view.x, view.y, m.width * view.scale, m.height * view.scale);
+    }
+    else {
+        drawGrid(m);
+    }
+
+    const trail = Number($('trail').value);
+    const from = trail > 0 ? Math.max(range.from, t - trail) : range.from;
+    const shown = members.filter((mem) => mem.visible);
+
+    for (const mem of shown) drawTrail(mem, from, t);
+    for (const mem of shown) drawDeaths(mem, from, t);
+    for (const mem of shown) drawAvatar(mem, stateAt(mem, t));
+}
+
+function drawGrid(m) {
+    ctx.strokeStyle = '#26221d'; ctx.lineWidth = 1;
+    const cells = Math.max(1, Math.round(m.size / 150 / 5));
+    for (let i = 0; i <= cells; i++) {
+        const [x0, y0] = worldToScreen(m.size * i / cells, 0), [x1, y1] = worldToScreen(m.size * i / cells, m.size);
+        ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+        const [a0, b0] = worldToScreen(0, m.size * i / cells), [a1, b1] = worldToScreen(m.size, m.size * i / cells);
+        ctx.beginPath(); ctx.moveTo(a0, b0); ctx.lineTo(a1, b1); ctx.stroke();
+    }
+}
+
+/* Glowing trail that fades with age. Track segments are not connected across breaks, deaths or offline time. */
+function drawTrail(mem, from, to) {
+    const end = lastAtOrBefore(mem.ts, to);
+    if (end < 0) return;
+    const start = Math.max(0, lastAtOrBefore(mem.ts, from));
+    const span = Math.max(1, to - from);
+    const paths = Array.from({ length: FADE_BUCKETS }, () => new Path2D());
+    const used = new Array(FADE_BUCKETS).fill(false);
+    let px = 0, py = 0, pen = false;
+
+    const lineTo = (x, y, ts, force) => {
+        const [sx, sy] = worldToScreen(x, y);
+        if (pen) {
+            if (!force && Math.abs(sx - px) + Math.abs(sy - py) < 1.5) return;     /* level of detail */
+            const k = Math.min(FADE_BUCKETS - 1, Math.max(0, Math.floor((ts - from) / span * FADE_BUCKETS)));
+            paths[k].moveTo(px, py); paths[k].lineTo(sx, sy); used[k] = true;
+        }
+        px = sx; py = sy; pen = true;
+    };
+
+    for (let j = start; j <= end; j++) {
+        const cur = mem.state[j], prev = j > start ? mem.state[j - 1] : 0;
+        const connected = j > start && !(cur & BREAK) && (prev & ALIVE) && (prev & ONLINE) && (cur & ONLINE);
+        if (!connected) pen = false;
+        if (cur & ONLINE) lineTo(mem.x[j], mem.y[j], mem.ts[j], !connected);
+    }
+    const now = stateAt(mem, to);
+    if (now.x !== undefined && now.alive && now.f > 0) lineTo(now.x, now.y, to, true);
+
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    for (let k = 0; k < FADE_BUCKETS; k++) {
+        if (!used[k]) continue;
+        const a = 0.12 + 0.88 * Math.pow((k + 1) / FADE_BUCKETS, 1.6);
+        ctx.strokeStyle = mem.color;
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.globalAlpha = a * 0.10; ctx.lineWidth = 11; ctx.stroke(paths[k]);
+        ctx.globalAlpha = a * 0.22; ctx.lineWidth = 6; ctx.stroke(paths[k]);
+        ctx.globalCompositeOperation = 'source-over';
+        if (k >= FADE_BUCKETS - 2) { ctx.shadowColor = mem.color; ctx.shadowBlur = 10; }
+        ctx.globalAlpha = a; ctx.lineWidth = 2; ctx.stroke(paths[k]);
+        ctx.shadowBlur = 0;
+    }
+    ctx.globalAlpha = 1;
+}
+
+function drawDeaths(mem, from, to) {
+    for (const ts of mem.deathTs) {
+        if (ts < from || ts > to) continue;
+        const i = lastAtOrBefore(mem.ts, ts);
+        const [sx, sy] = worldToScreen(mem.x[i], mem.y[i]);
+        ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(0,0,0,.75)'; cross(sx, sy, 5);
+        ctx.lineWidth = 2; ctx.strokeStyle = mem.color; cross(sx, sy, 5);
+    }
+}
+
+function cross(x, y, r) {
+    ctx.beginPath(); ctx.moveTo(x - r, y - r); ctx.lineTo(x + r, y + r);
+    ctx.moveTo(x + r, y - r); ctx.lineTo(x - r, y + r); ctx.stroke();
+}
+
+function drawAvatar(mem, s) {
+    if (s.x === undefined) return;
+    const [sx, sy] = worldToScreen(s.x, s.y);
+    const r = 15;
+    mem.screen = { x: sx, y: sy, r: r };
+
+    ctx.save();
+    ctx.shadowColor = s.alive ? mem.color : '#000'; ctx.shadowBlur = s.alive ? 16 : 6;
+    ctx.beginPath(); ctx.arc(sx, sy, r + 1.5, 0, Math.PI * 2);
+    ctx.fillStyle = s.alive ? mem.color : '#5a544b'; ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    ctx.beginPath(); ctx.arc(sx, sy, r - 1, 0, Math.PI * 2); ctx.clip();
+    if (mem.img) {
+        if (!s.alive) ctx.filter = 'grayscale(1) brightness(.55)';
+        ctx.drawImage(mem.img, sx - r, sy - r, r * 2, r * 2);
+    }
+    else {
+        ctx.fillStyle = '#26221d'; ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
+        ctx.fillStyle = s.alive ? mem.color : '#8a8377';
+        ctx.font = '600 14px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText((mem.name || '?').slice(0, 1).toUpperCase(), sx, sy + 1);
+    }
+    ctx.restore();
+
+    if (!s.alive) { ctx.lineWidth = 3; ctx.strokeStyle = '#e53935'; cross(sx, sy, 7); }
+
+    ctx.font = '12px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    const tw = ctx.measureText(mem.name).width;
+    ctx.fillStyle = 'rgba(0,0,0,.62)'; ctx.fillRect(sx - tw / 2 - 4, sy + r + 4, tw + 8, 16);
+    ctx.fillStyle = '#fff'; ctx.fillText(mem.name, sx, sy + r + 6);
+    ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic';
+}
+
+/* ---------- activity strip (also the scrubber) ---------- */
+
+function stripHeight() { return Math.max(28, members.length * 9 + 12); }
+
+function drawStrip() {
+    const w = strip.width / dpr(), h = strip.height / dpr();
+    sctx.setTransform(dpr(), 0, 0, dpr(), 0, 0);
+    sctx.clearRect(0, 0, w, h);
+    if (!wipe) return;
+    const span = Math.max(1, range.to - range.from);
+    const X = (ts) => (ts - range.from) / span * w;
+
+    members.forEach((mem, row) => {
+        const y = 6 + row * 9;
+        sctx.globalAlpha = mem.visible ? 1 : 0.2;
+        sctx.fillStyle = mem.color;
+        for (let j = 0; j < mem.ts.length; j++) {
+            if (!(mem.state[j] & ONLINE)) continue;
+            const linked = j + 1 < mem.ts.length && !(mem.state[j + 1] & BREAK);
+            const until = linked ? mem.ts[j + 1] : Math.min(mem.ts[j] + STALE_SECONDS, wipe.lastTs);
+            if (until < range.from || mem.ts[j] > range.to) continue;
+            sctx.globalAlpha = (mem.visible ? 1 : 0.2) * ((mem.state[j] & ALIVE) ? 0.9 : 0.3);
+            sctx.fillRect(X(mem.ts[j]), y, Math.max(1, X(until) - X(mem.ts[j])), 5);
+        }
+        sctx.globalAlpha = mem.visible ? 1 : 0.2;
+        sctx.fillStyle = '#e53935';
+        for (const ts of mem.deathTs) if (ts >= range.from && ts <= range.to) sctx.fillRect(X(ts) - 1, y - 2, 2, 9);
+    });
+    sctx.globalAlpha = 1;
+    sctx.fillStyle = '#fff';
+    sctx.fillRect(X(t) - 1, 0, 2, h);
+}
+
+function seekFromStrip(e) {
+    if (!wipe) return;
+    const r = strip.getBoundingClientRect();
+    const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+    setTime(range.from + f * (range.to - range.from));
+}
+
+/* ---------- sidebar ---------- */
+
+function renderPlayers() {
+    const box = $('players');
+    box.innerHTML = '';
+    for (const mem of members) {
+        const row = document.createElement('div');
+        row.className = 'player' + (mem.visible ? '' : ' off');
+        row.style.borderLeftColor = mem.color;
+        const pic = document.createElement('div');
+        pic.className = 'pic';
+        pic.style.boxShadow = `0 0 0 2px ${mem.color}`;
+        if (mem.avatar) pic.style.backgroundImage = `url("${mem.avatar}")`;
+        else { pic.textContent = (mem.name || '?').slice(0, 1).toUpperCase(); pic.style.color = mem.color; }
+        const txt = document.createElement('div');
+        txt.className = 'txt';
+        const name = document.createElement('div'); name.className = 'name'; name.textContent = mem.name;
+        const sub = document.createElement('div'); sub.className = 'sub';
+        mem.subEl = sub;
+        txt.append(name, sub);
+        row.append(pic, txt);
+        row.addEventListener('click', (e) => selectPlayer(mem, e.shiftKey || e.metaKey || e.ctrlKey));
+        box.appendChild(row);
+    }
+    updateSelectionInfo();
+    updateStats();
+}
+
+function selectPlayer(mem, additive) {
+    const shown = members.filter((m) => m.visible);
+    if (additive) {
+        mem.visible = !mem.visible;
+        if (!members.some((m) => m.visible)) members.forEach((m) => { m.visible = true; });
+    }
+    else if (shown.length === 1 && shown[0] === mem) {
+        members.forEach((m) => { m.visible = true; });
+    }
+    else {
+        members.forEach((m) => { m.visible = m === mem; });
+    }
+    renderPlayers();
+    dirty = true;
+}
+
+function updateSelectionInfo() {
+    const shown = members.filter((m) => m.visible);
+    $('selInfo').textContent = shown.length === members.length ? 'All players' :
+        (shown.length === 1 ? shown[0].name : `${shown.length} players`);
+    $('allBtn').style.visibility = shown.length === members.length ? 'hidden' : 'visible';
+}
+
+function updateStats() {
+    for (const mem of members) {
+        if (!mem.subEl) continue;
+        const s = stateAt(mem, t);
+        const km = (cumAt(mem, mem.dist, t) - cumAt(mem, mem.dist, range.from)) / 1000;
+        const hours = (cumAt(mem, mem.onlineSecs, t) - cumAt(mem, mem.onlineSecs, range.from)) / 3600;
+        const deaths = lastAtOrBefore(mem.deathTs, t) - lastAtOrBefore(mem.deathTs, range.from);
+        const status = s.x !== undefined ? (s.alive ? 'alive' : 'dead') : s.status;
+        mem.subEl.textContent = `${status} · ${km.toFixed(1)} km · ${deaths} deaths · ${hours.toFixed(1)} h`;
+    }
+}
+
+/* ---------- playback ---------- */
+
+function setTime(ts) {
+    if (!wipe) return;
+    t = Math.min(range.to, Math.max(range.from, ts));
+    dirty = true;
+}
+
+function setPlaying(on) {
+    playing = on && !!wipe;
+    $('play').textContent = playing ? 'Pause' : 'Play';
+    lastFrame = 0;
+}
+
+function somebodyPresent(ts) {
+    return members.some((mem) => stateAt(mem, ts).x !== undefined);
+}
+
+function frame(now) {
+    if (playing && wipe) {
+        const dt = lastFrame ? Math.min(0.25, (now - lastFrame) / 1000) : 0;
+        lastFrame = now;
+        let next = t + dt * Number($('speed').value);
+        if ($('skipIdle').checked && !somebodyPresent(next)) {
+            const k = lastAtOrBefore(activeTs, next) + 1;
+            if (k < activeTs.length) next = Math.max(next, activeTs[k]);
+        }
+        if (next >= range.to) { next = range.to; setPlaying(false); }
+        setTime(next);
+    }
+
+    if (dirty) {
+        dirty = false;
+        if ($('follow').checked && wipe) followSelected();
+        draw();
+        drawStrip();
+        updateStats();
+        if (wipe) {
+            $('clock').textContent = fmt(t);
+            history.replaceState(null, '', `#wipe=${wipe.id}&day=${range.key}&t=${Math.round(t)}`);
+        }
+    }
+    requestAnimationFrame(frame);
+}
+
+function followSelected() {
+    const shown = members.filter((m) => m.visible);
+    if (shown.length !== 1) return;
+    const s = stateAt(shown[0], t);
+    if (s.x === undefined) return;
+    const [ix, iy] = worldToImg(s.x, s.y);
+    view.x = canvas.width / dpr() / 2 - ix * view.scale;
+    view.y = canvas.height / dpr() / 2 - iy * view.scale;
+    clampView();
+}
+
+/* ---------- input ---------- */
+
+$('play').addEventListener('click', () => {
+    if (!playing && wipe && t >= range.to) setTime(range.from);
+    setPlaying(!playing);
+});
+$('toStart').addEventListener('click', () => { setPlaying(false); setTime(range.from); });
+$('toEnd').addEventListener('click', () => { setPlaying(false); setTime(range.to); });
+$('allBtn').addEventListener('click', () => { members.forEach((m) => { m.visible = true; }); renderPlayers(); dirty = true; });
+$('wipeSel').addEventListener('change', () => { location.hash = ''; loadWipe(Number($('wipeSel').value)); });
+$('trail').addEventListener('change', () => { dirty = true; });
+$('follow').addEventListener('change', () => { dirty = true; });
+window.addEventListener('resize', () => { fitView(); });
+
+let scrubbing = false;
+strip.addEventListener('mousedown', (e) => { scrubbing = true; seekFromStrip(e); });
+window.addEventListener('mousemove', (e) => { if (scrubbing) seekFromStrip(e); });
+
+let dragging = false, moved = false, lastX = 0, lastY = 0;
+canvas.addEventListener('mousedown', (e) => { dragging = true; moved = false; lastX = e.clientX; lastY = e.clientY; canvas.style.cursor = 'grabbing'; });
+window.addEventListener('mouseup', () => { dragging = false; scrubbing = false; canvas.style.cursor = 'grab'; });
+window.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    if (Math.abs(e.clientX - lastX) + Math.abs(e.clientY - lastY) > 2) moved = true;
+    view.x += e.clientX - lastX; view.y += e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    clampView(); dirty = true;
+});
+canvas.addEventListener('click', (e) => {
+    if (moved) return;
+    const r = canvas.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+    const hit = members.filter((m) => m.visible && m.screen && stateAt(m, t).x !== undefined)
+        .find((m) => Math.hypot(m.screen.x - mx, m.screen.y - my) <= m.screen.r + 3);
+    if (hit) selectPlayer(hit, e.shiftKey || e.metaKey || e.ctrlKey);
+});
+canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const r = canvas.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+    const ns = Math.min(view.fit * 16, Math.max(view.fit, view.scale * (e.deltaY < 0 ? 1.12 : 1 / 1.12)));
+    const k = ns / view.scale;
+    view.x = mx - (mx - view.x) * k; view.y = my - (my - view.y) * k; view.scale = ns;
+    clampView(); dirty = true;
+}, { passive: false });
+canvas.addEventListener('dblclick', () => { fitView(); });
+
+window.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
+    if (e.code === 'Space') { e.preventDefault(); $('play').click(); }
+    else if (e.code === 'ArrowRight') setTime(t + (e.shiftKey ? 600 : 60));
+    else if (e.code === 'ArrowLeft') setTime(t - (e.shiftKey ? 600 : 60));
+});
+
+requestAnimationFrame(frame);
+loadWipes().catch((e) => { showEmpty('Could not load team history.'); $('status').textContent = String(e && e.message || e); });
+</script>
+</body>
+</html>

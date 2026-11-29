@@ -48,6 +48,13 @@ module.exports = {
             return png[1];
         }
 
+        /* The profile page no longer always contains the avatar image, the XML profile does. */
+        const xml = await module.exports.scrape(`${Constants.STEAM_PROFILES_URL}${steamId}?xml=1`);
+        if (xml.status === 200 && typeof xml.data === 'string') {
+            const avatar = xml.data.match(/<avatarFull><!\[CDATA\[(https:\/\/[^\]]+)\]\]><\/avatarFull>/);
+            if (avatar) return avatar[1];
+        }
+
         return null;
     },
 

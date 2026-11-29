@@ -17,6 +17,11 @@ const Fs = require('fs');
 const Path = require('path');
 const { WebSocketServer } = require('ws');
 
+const Zlib = require('zlib');
+
+const getTeamHistoryStorage = require('./getTeamHistoryStorage');
+const Scrape = require('./scrape.js');
+
 const PUBLIC_DIR = Path.join(__dirname, '..', 'web', 'public');
 const MAPS_DIR = Path.join(__dirname, '..', '..', 'maps');
 
@@ -76,6 +81,14 @@ function handleRequest(req, res) {
         return streamFile(res, Path.join(MAPS_DIR, `${mapMatch[1]}_map_clean.png`), 'image/png');
     }
 
+    if (url === '/timeline' || url === '/timeline.html') {
+        return streamFile(res, Path.join(PUBLIC_DIR, 'timeline.html'), 'text/html; charset=utf-8');
+    }
+
+    if (url.startsWith('/api/history/') || url.startsWith('/map/history/')) {
+        return handleHistoryRequest(req, res, url);
+    }
+
     if (url === '/api/guilds') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify(Object.values(latestByGuild).map((d) => ({
@@ -88,12 +101,91 @@ function handleRequest(req, res) {
     res.end();
 }
 
+/* Team timeline: recorded team member positions (see teamHistoryHandler.js). */
+function handleHistoryRequest(req, res, url) {
+    let storage = null;
+    try {
+        storage = getTeamHistoryStorage();
+    }
+    catch (e) {
+        return sendJson(req, res, 503, { error: 'Team history is unavailable.' });
+    }
+
+    try {
+        if (url === '/api/history/wipes') {
+            return sendJson(req, res, 200, storage.listWipes());
+        }
+
+        const mapMatch = url.match(/^\/map\/history\/(\d+)$/);
+        if (mapMatch) {
+            return streamFile(res, storage.mapPath(mapMatch[1]), 'image/png', 'public, max-age=86400');
+        }
+
+        const match = url.match(/^\/api\/history\/wipe\/(\d+)(\/avatars)?$/);
+        const wipe = match ? storage.getWipe(Number(match[1])) : null;
+        if (!wipe) return sendJson(req, res, 404, { error: 'Not found.' });
+
+        if (match[2]) {
+            return resolveAvatars(storage, wipe.id).then(
+                (avatars) => sendJson(req, res, 200, avatars),
+                () => sendJson(req, res, 200, {}));
+        }
+
+        return sendJson(req, res, 200, {
+            wipe: wipe,
+            members: storage.listMembers(wipe.id),
+            tracks: storage.loadTracks(wipe.id)
+        });
+    }
+    catch (e) {
+        if (theClient) theClient.log('WEB', `history request failed [${url}]: ${errToString(e)}`, 'error');
+        return sendJson(req, res, 500, { error: 'Internal error.' });
+    }
+}
+
+/* Steam profile pictures for the members of a wipe. Looked up once per steamId, then kept in the database. */
+async function resolveAvatars(storage, wipeId) {
+    const avatars = {};
+    await Promise.all(storage.listMembers(wipeId).map(async (member) => {
+        let avatar = member.avatar || storage.findAvatar(member.steamId);
+        if (!avatar && /^\d{17}$/.test(member.steamId)) {
+            try {
+                avatar = await Promise.race([
+                    Scrape.scrapeSteamProfilePicture(theClient, member.steamId),
+                    new Promise((resolve) => setTimeout(resolve, 6000, null))
+                ]);
+            }
+            catch (e) { avatar = null; }
+        }
+        if (avatar && avatar !== member.avatar) storage.setAvatar(wipeId, member.steamId, avatar);
+        if (avatar) avatars[member.steamId] = avatar;
+    }));
+    return avatars;
+}
+
+function sendJson(req, res, status, body) {
+    const json = Buffer.from(JSON.stringify(body));
+    const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
+
+    if (json.length > 1024 && /\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+        headers['Content-Encoding'] = 'gzip';
+        return Zlib.gzip(json, (error, zipped) => {
+            if (error) { res.writeHead(500); return res.end(); }
+            res.writeHead(status, headers);
+            res.end(zipped);
+        });
+    }
+
+    res.writeHead(status, headers);
+    res.end(json);
+}
+
 /* Stream a file to the response (never buffers the whole file in memory). */
-function streamFile(res, filePath, contentType) {
+function streamFile(res, filePath, contentType, cacheControl = 'no-cache') {
     const stream = Fs.createReadStream(filePath);
     stream.on('error', () => { res.writeHead(404); res.end(); });
     stream.once('open', () => {
-        res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-cache' });
+        res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': cacheControl });
     });
     stream.pipe(res);
 }

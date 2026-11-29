@@ -21,30 +21,54 @@
 const Config = require('../../config');
 const getTeamHistoryStorage = require('../util/getTeamHistoryStorage');
 
+const Fs = require('fs');
+const Path = require('path');
+
 const PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MAX_CONSECUTIVE_FAILURES = 5;
+const HEARTBEAT_SECONDS = 5 * 60;   /* Online members get a point at least this often, even when standing still */
+const GAP_SECONDS = 2 * 60;         /* No poll for this long: the bot was not watching, start new track segments */
+const TOUCH_SECONDS = 60;
 
-/* `${guildId}|${serverId}` -> { wipeTime, wipeId, members: Map<steamId, lastState>, names: Map<steamId, name> } */
+/* `${guildId}|${serverId}` -> { wipeTime, wipeId, lastPollTs, lastTouchTs, mapSaved, members, names } */
 const sessions = new Map();
 
 let lastPruneMs = 0;
 let consecutiveFailures = 0;
 let disabled = false;
 
+function anchorOf(steamId, last) {
+    return { ts: last.seenTs, steamId: steamId, x: last.x, y: last.y, alive: last.alive, online: last.online };
+}
+
 /*
-    Decide which points to store for one poll. A point is stored when a member is seen for the first
-    time, changes alive/online state, or (while alive and online) moves at least minDistance.
+    Decide which points to store for one poll. A point is stored when a member
+    - is seen for the first time (flagged brk: nothing is known about the time before it),
+    - changes alive/online state,
+    - moves at least minDistance while alive and online,
+    - is online and has not had a point for HEARTBEAT_SECONDS.
 
-    Because standing still stores nothing, the last stored point can be much older than the previous
-    poll. Before storing a change we therefore repeat the old position at the previous poll time
-    (the "anchor"), so a replay shows the member waiting there instead of drifting slowly.
+    Because standing still stores nothing, the last stored point can be older than the previous poll.
+    Before storing a change we therefore repeat the old position at the previous poll time (the
+    "anchor"), so a replay shows the member waiting there instead of drifting slowly.
 
-    Mutates session.members / session.names. Exported for tests.
+    When polling stopped for a while (lost connection) every track is closed with its anchor and
+    members start over as first sightings, so a replay does not connect points across the outage.
+
+    Mutates session. Exported for tests.
 */
 function collect(session, members, ts, minDistance) {
     const points = [];
     const renamed = [];
     const present = new Set();
+
+    if (session.lastPollTs !== undefined && ts - session.lastPollTs > GAP_SECONDS) {
+        for (const [steamId, last] of session.members) {
+            if (last.seenTs > last.ts) points.push(anchorOf(steamId, last));
+        }
+        session.members.clear();
+    }
+    session.lastPollTs = ts;
 
     for (const member of members) {
         const steamId = member.steamId.toString();
@@ -59,7 +83,7 @@ function collect(session, members, ts, minDistance) {
         }
 
         if (last === undefined) {
-            points.push({ ts: ts, steamId: steamId, ...current });
+            points.push({ ts: ts, steamId: steamId, ...current, brk: true });
             session.members.set(steamId, { ...current, ts: ts, seenTs: ts });
             continue;
         }
@@ -69,13 +93,14 @@ function collect(session, members, ts, minDistance) {
             Math.hypot(current.x - last.x, current.y - last.y) >= minDistance;
 
         if (stateChanged || moved) {
-            if (last.seenTs > last.ts) {
-                points.push({
-                    ts: last.seenTs, steamId: steamId, x: last.x, y: last.y, alive: last.alive, online: last.online
-                });
-            }
+            if (last.seenTs > last.ts) points.push(anchorOf(steamId, last));
             points.push({ ts: ts, steamId: steamId, ...current });
             session.members.set(steamId, { ...current, ts: ts, seenTs: ts });
+        }
+        else if (current.online && ts - last.ts >= HEARTBEAT_SECONDS) {
+            points.push({ ts: ts, steamId: steamId, x: last.x, y: last.y, alive: last.alive, online: last.online });
+            last.ts = ts;
+            last.seenTs = ts;
         }
         else {
             last.seenTs = ts;
@@ -87,12 +112,24 @@ function collect(session, members, ts, minDistance) {
         if (present.has(steamId)) continue;
 
         if (last.online) {
+            if (last.seenTs > last.ts) points.push(anchorOf(steamId, last));
             points.push({ ts: ts, steamId: steamId, x: last.x, y: last.y, alive: last.alive, online: false });
         }
         session.members.delete(steamId);
     }
 
     return { points: points, renamed: renamed };
+}
+
+/* Copy the clean map of this wipe once, so old wipes can still be replayed on the right map. */
+function saveMapOnce(storage, session, rustplus, mapSize) {
+    if (session.mapSaved || !rustplus.map) return;
+
+    const image = Path.join(__dirname, '..', '..', 'maps', `${rustplus.guildId}_map_clean.png`);
+    if (!Fs.existsSync(image)) return;
+
+    storage.saveMap(session.wipeId, image, rustplus.map.width, rustplus.map.height, rustplus.map.oceanMargin, mapSize);
+    session.mapSaved = true;
 }
 
 function record(rustplus, info, teamInfo) {
@@ -103,21 +140,34 @@ function record(rustplus, info, teamInfo) {
         const storage = getTeamHistoryStorage();
         const ts = Math.floor(Date.now() / 1000);
         const wipeTime = Number(info.wipeTime) || 0;
+        const mapSize = (rustplus.info && rustplus.info.correctedMapSize) || info.mapSize;
         const key = `${rustplus.guildId}|${rustplus.serverId}`;
 
         let session = sessions.get(key);
         if (session === undefined || session.wipeTime !== wipeTime) {
+            const wipeId = storage.ensureWipe(rustplus.guildId, rustplus.serverId, wipeTime, info.name, mapSize, ts);
             session = {
                 wipeTime: wipeTime,
-                wipeId: storage.ensureWipe(rustplus.guildId, rustplus.serverId, wipeTime, info.name, info.mapSize, ts),
+                wipeId: wipeId,
+                lastTouchTs: ts,
+                mapSaved: storage.hasMap(wipeId),
                 members: new Map(),
-                names: new Map()
+                names: new Map(storage.listMembers(wipeId).map((member) => [member.steamId, member.name]))
             };
             sessions.set(key, session);
         }
 
+        saveMapOnce(storage, session, rustplus, mapSize);
+
         const { points, renamed } = collect(session, teamInfo.members, ts, Config.general.teamHistoryMinDistance);
-        storage.write(session.wipeId, ts, points, renamed);
+        if (points.length > 0 || renamed.length > 0) {
+            storage.write(session.wipeId, ts, points, renamed);
+            session.lastTouchTs = ts;
+        }
+        else if (ts - session.lastTouchTs >= TOUCH_SECONDS) {
+            storage.touch(session.wipeId, ts);
+            session.lastTouchTs = ts;
+        }
 
         const retentionDays = Config.general.teamHistoryRetentionDays;
         if (retentionDays > 0 && Date.now() - lastPruneMs > PRUNE_INTERVAL_MS) {
@@ -136,4 +186,4 @@ function record(rustplus, info, teamInfo) {
     }
 }
 
-module.exports = { record, collect };
+module.exports = { record, collect, HEARTBEAT_SECONDS, GAP_SECONDS };

@@ -121,6 +121,20 @@ function collect(session, members, ts, minDistance) {
     return { points: points, renamed: renamed };
 }
 
+/* Named places of the map: [{ name, x, y }]. Train tunnel entrances are left out, there are too many. */
+function monumentLabels(map) {
+    const labels = [];
+    for (const monument of map.monuments || []) {
+        const token = `${monument.token}`;
+        if (token === 'DungeonBase' || token.startsWith('train_tunnel')) continue;
+
+        const info = map.monumentInfo ? map.monumentInfo[token] : null;
+        const name = info && info.clean ? info.clean : token.replace(/_display_name$/, '').replace(/_/g, ' ');
+        labels.push({ name: name, x: Math.round(monument.x), y: Math.round(monument.y) });
+    }
+    return labels;
+}
+
 /* Copy the clean map of this wipe once, so old wipes can still be replayed on the right map. */
 function saveMapOnce(storage, session, rustplus, mapSize) {
     if (session.mapSaved || !rustplus.map) return;
@@ -128,7 +142,8 @@ function saveMapOnce(storage, session, rustplus, mapSize) {
     const image = Path.join(__dirname, '..', '..', 'maps', `${rustplus.guildId}_map_clean.png`);
     if (!Fs.existsSync(image)) return;
 
-    storage.saveMap(session.wipeId, image, rustplus.map.width, rustplus.map.height, rustplus.map.oceanMargin, mapSize);
+    storage.saveMap(session.wipeId, image, rustplus.map.width, rustplus.map.height, rustplus.map.oceanMargin,
+        mapSize, monumentLabels(rustplus.map));
     session.mapSaved = true;
 }
 
@@ -150,7 +165,7 @@ function record(rustplus, info, teamInfo) {
                 wipeTime: wipeTime,
                 wipeId: wipeId,
                 lastTouchTs: ts,
-                mapSaved: storage.hasMap(wipeId),
+                mapSaved: storage.hasMapDetails(wipeId),
                 members: new Map(),
                 names: new Map(storage.listMembers(wipeId).map((member) => [member.steamId, member.name]))
             };
@@ -186,4 +201,4 @@ function record(rustplus, info, teamInfo) {
     }
 }
 
-module.exports = { record, collect, HEARTBEAT_SECONDS, GAP_SECONDS };
+module.exports = { record, collect, monumentLabels, HEARTBEAT_SECONDS, GAP_SECONDS };

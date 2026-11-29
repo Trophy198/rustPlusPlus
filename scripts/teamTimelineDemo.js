@@ -111,7 +111,10 @@ function seedDemo() {
     const wipeId = storage.ensureWipe('demo', 'relay-demo', startTs - 3600, 'Demo Server · simulated team', MAP_SIZE, startTs);
 
     const map = findMap();
-    if (map) storage.saveMap(wipeId, map, MAP_SIZE / 2 + 1000, MAP_SIZE / 2 + 1000, 500, MAP_SIZE);
+    const names = ['Launch Site', 'Airfield', 'Power Plant', 'Outpost', 'Harbor', 'Bandit Camp', 'The Dome',
+        'Lighthouse', 'Train Yard', 'Ferry Terminal'];
+    const monuments = PLACES.map(([x, y], index) => ({ name: names[index], x: x, y: y }));
+    if (map) storage.saveMap(wipeId, map, MAP_SIZE / 2 + 1000, MAP_SIZE / 2 + 1000, 500, MAP_SIZE, monuments);
 
     const agents = NAMES.map((_, index) => createAgent(index, startTs, now));
     const session = { members: new Map(), names: new Map() };

@@ -111,6 +111,12 @@ class TeamHistoryStorage {
                 PRIMARY KEY (wipe_id, steam_id)
             );
         `);
+
+        /* Columns added after the first release. */
+        const wipeColumns = this.db.prepare('PRAGMA table_info(team_wipe)').all().map((column) => column.name);
+        if (!wipeColumns.includes('monuments')) {
+            this.db.exec('ALTER TABLE team_wipe ADD COLUMN monuments TEXT');     /* JSON: [{ name, x, y }] */
+        }
     }
 
     prepareStatements() {
@@ -127,7 +133,8 @@ class TeamHistoryStorage {
             `),
             touchWipe: this.db.prepare(`UPDATE team_wipe SET last_ts = ? WHERE id = ?`),
             setWipeMap: this.db.prepare(`
-                UPDATE team_wipe SET map_width = ?, map_height = ?, ocean_margin = ?, map_size = ? WHERE id = ?
+                UPDATE team_wipe SET map_width = ?, map_height = ?, ocean_margin = ?, map_size = ?, monuments = ?
+                WHERE id = ?
             `),
             setAvatar: this.db.prepare(`UPDATE team_member SET avatar = ? WHERE wipe_id = ? AND steam_id = ?`),
             findAvatar: this.db.prepare(`
@@ -151,7 +158,8 @@ class TeamHistoryStorage {
             getWipe: this.db.prepare(`
                 SELECT id, guild_id AS guildId, server_id AS serverId, wipe_time AS wipeTime,
                     server_name AS serverName, map_size AS mapSize, map_width AS mapWidth,
-                    map_height AS mapHeight, ocean_margin AS oceanMargin, first_ts AS firstTs, last_ts AS lastTs
+                    map_height AS mapHeight, ocean_margin AS oceanMargin, monuments,
+                    first_ts AS firstTs, last_ts AS lastTs
                 FROM team_wipe WHERE id = ?
             `),
             listMembers: this.db.prepare(`
@@ -187,10 +195,19 @@ class TeamHistoryStorage {
         return Fs.existsSync(this.mapPath(wipeId));
     }
 
-    /* Keep a copy of the wipe's clean map image together with what is needed to place points on it. */
-    saveMap(wipeId, sourceImagePath, width, height, oceanMargin, mapSize) {
+    /* True when the wipe has its map copy and its monument list. */
+    hasMapDetails(wipeId) {
+        const wipe = this.statements.getWipe.get(wipeId);
+        return this.hasMap(wipeId) && wipe !== undefined && wipe.monuments !== null;
+    }
+
+    /*
+        Keep a copy of the wipe's clean map image together with what is needed to place points on it,
+        and the monuments ([{ name, x, y }], world coordinates) to label it.
+    */
+    saveMap(wipeId, sourceImagePath, width, height, oceanMargin, mapSize, monuments = []) {
         Fs.copyFileSync(sourceImagePath, this.mapPath(wipeId));
-        this.statements.setWipeMap.run(width, height, oceanMargin, mapSize, wipeId);
+        this.statements.setWipeMap.run(width, height, oceanMargin, mapSize, JSON.stringify(monuments), wipeId);
     }
 
     touch(wipeId, ts) {
@@ -226,7 +243,11 @@ class TeamHistoryStorage {
 
     getWipe(wipeId) {
         const wipe = this.statements.getWipe.get(wipeId);
-        return wipe === undefined ? null : { ...wipe, hasMap: this.hasMap(wipe.id) };
+        if (wipe === undefined) return null;
+
+        let monuments = [];
+        try { monuments = JSON.parse(wipe.monuments) || []; } catch (e) { /* none stored */ }
+        return { ...wipe, monuments: monuments, hasMap: this.hasMap(wipe.id) };
     }
 
     listMembers(wipeId) {

@@ -66,6 +66,9 @@
     #days button { font-size: 12px; padding: 3px 10px; color: #b9b2a5; }
     #days button.on { background: #cd412b; border-color: #cd412b; color: #fff; }
     #play, #toStart, #toEnd { min-width: 0; }
+    body.wide header, body.wide #side, body.wide #days, body.wide #range, body.wide .optional { display: none !important; }
+    body.wide #bar { padding: 6px 10px 8px; }
+    body.wide #controls { margin-bottom: 6px; }
     #strip { width: 100%; display: block; cursor: pointer; border-radius: 4px; background: #14110f; }
 </style>
 </head>
@@ -80,7 +83,7 @@
     <div id="side">
         <div id="sideHead"><span id="selInfo">All players</span><button id="allBtn">Show all</button></div>
         <div id="players"></div>
-        <div id="hint">Click a player to view only them. Shift-click to add or remove. Scroll to zoom, drag to pan, double-click to reset.</div>
+        <div id="hint">Click a player to view only them. Shift-click to add or remove. Scroll to zoom, drag to pan, double-click to reset. F shows only the map.</div>
     </div>
     <div id="wrap">
         <canvas id="map"></canvas>
@@ -105,8 +108,11 @@
                 <option value="21600">6 hours</option><option value="0">Everything shown</option>
             </select>
         </label>
-        <label><input type="checkbox" id="skipIdle" checked /> Skip time with nobody online</label>
+        <label class="optional"><input type="checkbox" id="skipIdle" checked /> Skip time with nobody online</label>
         <label><input type="checkbox" id="follow" /> Follow selected</label>
+        <label><input type="checkbox" id="showNames" checked /> Place names</label>
+        <label><input type="checkbox" id="showGrid" /> Grid</label>
+        <button id="wide" title="Show only the map (F)">Map only</button>
         <span id="range"></span>
     </div>
     <div id="days"></div>
@@ -129,6 +135,9 @@ let wipe = null, members = [], t = 0, playing = false, lastFrame = 0, dirty = tr
 let activeTs = [];                         /* sorted timestamps at which somebody is online */
 let days = [];                             /* [{ key, label, from, to }] play days with activity */
 const range = { from: 0, to: 0, key: 'all' };   /* the part of the wipe currently shown */
+let stripRows = [];                        /* members that were online at some point in the range */
+let wide = false;                          /* map-only mode */
+const GRID_DIAMETER = 146.28571;           /* size of one Rust map grid cell in meters */
 const view = { scale: 1, x: 0, y: 0, fit: 1 };
 const dpr = () => window.devicePixelRatio || 1;
 
@@ -271,7 +280,34 @@ function setRange(key, wantedT) {
     const first = activeTs[lastAtOrBefore(activeTs, range.from - 1) + 1];
     t = (wantedT >= range.from && wantedT <= range.to) ? wantedT :
         (first !== undefined && first <= range.to ? first : range.from);
+
+    stripRows = members.filter((mem) => {
+        for (let j = 0; j < mem.ts.length && mem.ts[j] <= range.to; j++) {
+            if (!(mem.state[j] & ONLINE)) continue;
+            const until = j + 1 < mem.ts.length ? mem.ts[j + 1] : mem.ts[j] + STALE_SECONDS;
+            if (until >= range.from) return true;
+        }
+        return false;
+    });
+    layoutChanged();
+}
+
+/* The size of the map area changed (strip height, map-only mode): keep the current zoom and position. */
+function layoutChanged() {
+    resizeCanvas();
+    const m = meta(), w = canvas.width / dpr(), h = canvas.height / dpr();
+    const fit = Math.min(w / m.width, h / m.height);
+    if (view.scale <= view.fit * 1.001) { view.fit = fit; view.scale = fit; }
+    else view.fit = fit;
+    clampView();
     dirty = true;
+}
+
+function setWide(on) {
+    wide = on;
+    document.body.classList.toggle('wide', wide);
+    $('wide').textContent = wide ? 'Exit map only' : 'Map only';
+    layoutChanged();
 }
 
 /* Value of a cumulative per-point array (distance, online time) at time ts. */
@@ -377,8 +413,11 @@ function draw() {
         ctx.fillRect(view.x, view.y, m.width * view.scale, m.height * view.scale);
     }
     else {
-        drawGrid(m);
+        drawPlainGrid(m);
     }
+
+    if ($('showGrid').checked) drawRustGrid(m);
+    if ($('showNames').checked) drawMonuments();
 
     const trail = Number($('trail').value);
     const from = trail > 0 ? Math.max(range.from, t - trail) : range.from;
@@ -389,7 +428,71 @@ function draw() {
     for (const mem of shown) drawAvatar(mem, stateAt(mem, t));
 }
 
-function drawGrid(m) {
+function gridLetters(index) {
+    let text = '';
+    for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) text = String.fromCharCode(65 + (n - 1) % 26) + text;
+    return text;
+}
+
+/* The in-game map grid (A0, B7, ...). Cell labels appear when zoomed in, edge labels otherwise. */
+function drawRustGrid(m) {
+    const count = Math.max(1, Math.floor(m.size / GRID_DIAMETER));
+    const [x0, y0] = worldToScreen(0, m.size), [x1, y1] = worldToScreen(m.size, 0);
+    const cell = (x1 - x0) / count;
+    const w = canvas.width / dpr(), h = canvas.height / dpr();
+
+    ctx.strokeStyle = 'rgba(255,255,255,.16)'; ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 0; i <= count; i++) {
+        ctx.moveTo(x0 + i * cell, y0); ctx.lineTo(x0 + i * cell, y1);
+        ctx.moveTo(x0, y0 + i * cell); ctx.lineTo(x1, y0 + i * cell);
+    }
+    ctx.stroke();
+
+    ctx.fillStyle = 'rgba(255,255,255,.6)'; ctx.font = '10px sans-serif';
+    if (cell >= 44) {
+        ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+        for (let c = 0; c < count; c++) {
+            const x = x0 + c * cell;
+            if (x > w || x + cell < 0) continue;
+            for (let r = 0; r < count; r++) {
+                const y = y0 + r * cell;
+                if (y > h || y + cell < 0) continue;
+                ctx.fillText(gridLetters(c) + r, x + 3, y + 3);
+            }
+        }
+    }
+    else if (cell >= 8) {
+        const every = cell >= 18 ? 1 : (cell >= 11 ? 2 : 4);
+        ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+        for (let c = 0; c < count; c += every) ctx.fillText(gridLetters(c), x0 + (c + 0.5) * cell, y0 - 3);
+        ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+        for (let r = 0; r < count; r += every) ctx.fillText(String(r), x0 - 4, y0 + (r + 0.5) * cell);
+    }
+    ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic';
+}
+
+/* Monument names. A label that would overlap one already drawn is left out until you zoom in. */
+function drawMonuments() {
+    const list = (wipe && wipe.monuments) || [];
+    const w = canvas.width / dpr(), h = canvas.height / dpr();
+    const placed = [];
+    ctx.font = '600 11px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    for (const monument of list) {
+        const [sx, sy] = worldToScreen(monument.x, monument.y);
+        if (sx < -60 || sy < -10 || sx > w + 60 || sy > h + 10) continue;
+        const half = ctx.measureText(monument.name).width / 2 + 4;
+        const box = [sx - half, sy - 8, sx + half, sy + 8];
+        if (placed.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) continue;
+        placed.push(box);
+        ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(0,0,0,.85)'; ctx.strokeText(monument.name, sx, sy);
+        ctx.fillStyle = '#f1e9d8'; ctx.fillText(monument.name, sx, sy);
+    }
+    ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic';
+}
+
+function drawPlainGrid(m) {
     ctx.strokeStyle = '#26221d'; ctx.lineWidth = 1;
     const cells = Math.max(1, Math.round(m.size / 150 / 5));
     for (let i = 0; i <= cells; i++) {
@@ -497,7 +600,7 @@ function drawAvatar(mem, s) {
 
 /* ---------- activity strip (also the scrubber) ---------- */
 
-function stripHeight() { return Math.max(28, members.length * 9 + 12); }
+function stripHeight() { return wide ? 16 : Math.max(28, stripRows.length * 9 + 12); }
 
 function drawStrip() {
     const w = strip.width / dpr(), h = strip.height / dpr();
@@ -507,8 +610,9 @@ function drawStrip() {
     const span = Math.max(1, range.to - range.from);
     const X = (ts) => (ts - range.from) / span * w;
 
-    members.forEach((mem, row) => {
-        const y = 6 + row * 9;
+    stripRows.forEach((mem, row) => {
+        if (wide && !mem.visible) return;
+        const y = wide ? 5 : 6 + row * 9;        /* map-only mode: one combined row */
         sctx.globalAlpha = mem.visible ? 1 : 0.2;
         sctx.fillStyle = mem.color;
         for (let j = 0; j < mem.ts.length; j++) {
@@ -665,6 +769,14 @@ $('toEnd').addEventListener('click', () => { setPlaying(false); setTime(range.to
 $('allBtn').addEventListener('click', () => { members.forEach((m) => { m.visible = true; }); renderPlayers(); dirty = true; });
 $('wipeSel').addEventListener('change', () => { location.hash = ''; loadWipe(Number($('wipeSel').value)); });
 $('trail').addEventListener('change', () => { dirty = true; });
+$('wide').addEventListener('click', () => setWide(!wide));
+for (const id of ['showNames', 'showGrid']) {
+    try { const saved = localStorage.getItem('timeline.' + id); if (saved !== null) $(id).checked = saved === '1'; } catch (e) { /* no storage */ }
+    $(id).addEventListener('change', () => {
+        try { localStorage.setItem('timeline.' + id, $(id).checked ? '1' : '0'); } catch (e) { /* no storage */ }
+        dirty = true;
+    });
+}
 $('follow').addEventListener('change', () => { dirty = true; });
 window.addEventListener('resize', () => { fitView(); });
 
@@ -702,6 +814,8 @@ canvas.addEventListener('dblclick', () => { fitView(); });
 window.addEventListener('keydown', (e) => {
     if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
     if (e.code === 'Space') { e.preventDefault(); $('play').click(); }
+    else if (e.code === 'KeyF') setWide(!wide);
+    else if (e.code === 'Escape' && wide) setWide(false);
     else if (e.code === 'ArrowRight') setTime(t + (e.shiftKey ? 600 : 60));
     else if (e.code === 'ArrowLeft') setTime(t - (e.shiftKey ? 600 : 60));
 });

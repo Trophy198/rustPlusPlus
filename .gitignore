@@ -10,7 +10,8 @@ data/staticData.sqlite-shm
 data/staticData.sqlite-wal
 data/runtimeData.sqlite
 data/runtimeData.sqlite-shm
-data/runtimeData.sqlite-waldata/teamHistory.sqlite
+data/runtimeData.sqlite-wal
+data/teamHistory.sqlite
 data/teamHistory.sqlite-shm
 data/teamHistory.sqlite-wal
 data/teamHistoryMaps/

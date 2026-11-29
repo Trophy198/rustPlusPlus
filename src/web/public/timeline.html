@@ -153,7 +153,9 @@ function lastAtOrBefore(arr, value) {
 /* ---------- data ---------- */
 
 async function loadWipes() {
-    const wipes = await (await fetch('/api/history/wipes')).json();
+    const response = await fetch('/api/history/wipes');
+    if (response.status === 401) { location.href = '/login'; return; }
+    const wipes = await response.json();
     const sel = $('wipeSel');
     sel.innerHTML = '';
     for (const w of wipes) {
@@ -175,7 +177,9 @@ async function loadWipes() {
 async function loadWipe(id) {
     setPlaying(false);
     $('status').textContent = 'loading…';
-    const data = await (await fetch('/api/history/wipe/' + id)).json();
+    const response = await fetch('/api/history/wipe/' + id);
+    if (response.status === 401) { location.href = '/login'; return; }
+    const data = await response.json();
     wipe = data.wipe;
 
     members = data.members.filter((m) => data.tracks[m.steamId]).map((m) => ({ ...m, ...data.tracks[m.steamId] }));

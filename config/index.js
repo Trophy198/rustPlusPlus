@@ -32,6 +32,8 @@ module.exports = {
     web: {
         enabled: process.env.RPP_WEB_ENABLED !== 'false', /* Live map Web UI (default on) */
         port: parseInt(process.env.RPP_WEB_PORT) || 3000,
+        auth: process.env.RPP_WEB_AUTH === 'always' ? 'always' : 'auto', /* auto: requests from this machine need no password */
+        publicUrl: process.env.RPP_WEB_PUBLIC_URL || '', /* Address other people open, e.g. http://203.0.113.5:3000 */
     },
     discord: {
         username: process.env.RPP_DISCORD_USERNAME || 'localrustplusjs_version',

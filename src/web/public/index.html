@@ -287,7 +287,10 @@ function connect() {
     const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
     wsRef = ws;
     ws.onopen = () => { statusEl.className = 'live'; statusEl.textContent = 'live'; };
-    ws.onclose = () => { statusEl.className = 'down'; statusEl.textContent = 'reconnecting…'; setTimeout(connect, 2000); };
+    ws.onclose = (ev) => {
+        if (ev.code === 4401) { location.href = '/login'; return; }   /* session ended or password changed */
+        statusEl.className = 'down'; statusEl.textContent = 'reconnecting…'; setTimeout(connect, 2000);
+    };
     ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'init') { (msg.guilds || []).forEach(g => { populateGuild(g.guildId, g.serverName); applySnapshot(g); }); }

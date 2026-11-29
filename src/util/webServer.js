@@ -19,8 +19,12 @@ const { WebSocketServer } = require('ws');
 
 const Zlib = require('zlib');
 
+const Config = require('../../config');
 const getTeamHistoryStorage = require('./getTeamHistoryStorage');
 const Scrape = require('./scrape.js');
+const WebAuth = require('./webAuth.js');
+
+const AUTH_MODE = Config.web && Config.web.auth === 'always' ? 'always' : 'auto';
 
 const PUBLIC_DIR = Path.join(__dirname, '..', 'web', 'public');
 const MAPS_DIR = Path.join(__dirname, '..', '..', 'maps');
@@ -39,18 +43,29 @@ function start(client, port) {
     httpServer = Http.createServer(handleRequest);
     wss = new WebSocketServer({ server: httpServer });
 
-    wss.on('connection', (ws) => {
+    wss.on('connection', (ws, req) => {
         ws._camera = null;
+        ws._access = WebAuth.getAccess(theClient, req, AUTH_MODE);
+
+        if (!WebAuth.hasAnyAccess(ws._access)) {
+            ws.close(4401, 'login required');
+            return;
+        }
 
         try {
-            ws.send(JSON.stringify({ type: 'init', guilds: Object.values(latestByGuild) }));
+            ws.send(JSON.stringify({
+                type: 'init',
+                guilds: Object.values(latestByGuild).filter((d) => WebAuth.canSee(ws._access, d.guildId))
+            }));
         }
         catch (e) { /* ignore */ }
 
         ws.on('message', (raw) => {
             let msg;
             try { msg = JSON.parse(raw); } catch (e) { return; }
-            if (msg.type === 'camera:subscribe') startCamera(ws, msg.guildId, msg.identifier);
+            if (msg.type === 'camera:subscribe') {
+                if (WebAuth.canSee(ws._access, msg.guildId)) startCamera(ws, msg.guildId, msg.identifier);
+            }
             else if (msg.type === 'camera:unsubscribe') stopCamera(ws);
         });
 
@@ -71,6 +86,19 @@ function start(client, port) {
 function handleRequest(req, res) {
     const url = req.url.split('?')[0];
 
+    if (url === '/login') return handleLogin(req, res);
+    if (url === '/logout') {
+        res.writeHead(303, { 'Set-Cookie': WebAuth.logoutCookie(), 'Location': '/login' });
+        return res.end();
+    }
+
+    const access = WebAuth.getAccess(theClient, req, AUTH_MODE);
+    if (!WebAuth.hasAnyAccess(access)) {
+        if (url.startsWith('/api/') || url.startsWith('/map/')) return sendJson(req, res, 401, { error: 'Login required.' });
+        res.writeHead(303, { 'Location': '/login' });
+        return res.end();
+    }
+
     if (url === '/' || url === '/index.html') {
         return streamFile(res, Path.join(PUBLIC_DIR, 'index.html'), 'text/html; charset=utf-8');
     }
@@ -78,6 +106,7 @@ function handleRequest(req, res) {
     /* Clean (marker-less) map image per guild - used as the canvas background. */
     const mapMatch = url.match(/^\/map\/(\d+)$/);
     if (mapMatch) {
+        if (!WebAuth.canSee(access, mapMatch[1])) return sendJson(req, res, 403, { error: 'Forbidden.' });
         return streamFile(res, Path.join(MAPS_DIR, `${mapMatch[1]}_map_clean.png`), 'image/png');
     }
 
@@ -86,12 +115,12 @@ function handleRequest(req, res) {
     }
 
     if (url.startsWith('/api/history/') || url.startsWith('/map/history/')) {
-        return handleHistoryRequest(req, res, url);
+        return handleHistoryRequest(req, res, url, access);
     }
 
     if (url === '/api/guilds') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify(Object.values(latestByGuild).map((d) => ({
+        return res.end(JSON.stringify(Object.values(latestByGuild).filter((d) => WebAuth.canSee(access, d.guildId)).map((d) => ({
             guildId: d.guildId,
             serverName: d.serverName
         }))));
@@ -102,7 +131,7 @@ function handleRequest(req, res) {
 }
 
 /* Team timeline: recorded team member positions (see teamHistoryHandler.js). */
-function handleHistoryRequest(req, res, url) {
+function handleHistoryRequest(req, res, url, access) {
     let storage = null;
     try {
         storage = getTeamHistoryStorage();
@@ -113,17 +142,17 @@ function handleHistoryRequest(req, res, url) {
 
     try {
         if (url === '/api/history/wipes') {
-            return sendJson(req, res, 200, storage.listWipes());
+            return sendJson(req, res, 200, storage.listWipes().filter((w) => WebAuth.canSee(access, w.guildId)));
         }
 
         const mapMatch = url.match(/^\/map\/history\/(\d+)$/);
-        if (mapMatch) {
-            return streamFile(res, storage.mapPath(mapMatch[1]), 'image/png', 'public, max-age=86400');
-        }
-
-        const match = url.match(/^\/api\/history\/wipe\/(\d+)(\/avatars)?$/);
+        const match = mapMatch || url.match(/^\/api\/history\/wipe\/(\d+)(\/avatars)?$/);
         const wipe = match ? storage.getWipe(Number(match[1])) : null;
-        if (!wipe) return sendJson(req, res, 404, { error: 'Not found.' });
+        if (!wipe || !WebAuth.canSee(access, wipe.guildId)) return sendJson(req, res, 404, { error: 'Not found.' });
+
+        if (mapMatch) {
+            return streamFile(res, storage.mapPath(wipe.id), 'image/png', 'private, max-age=86400');
+        }
 
         if (match[2]) {
             return resolveAvatars(storage, wipe.id).then(
@@ -140,6 +169,87 @@ function handleHistoryRequest(req, res, url) {
     catch (e) {
         if (theClient) theClient.log('WEB', `history request failed [${url}]: ${errToString(e)}`, 'error');
         return sendJson(req, res, 500, { error: 'Internal error.' });
+    }
+}
+
+/* Login page (GET) and password check (POST). The link with ?g=<guild id> comes from the /web Discord command. */
+function handleLogin(req, res) {
+    const query = new URLSearchParams(req.url.split('?')[1] || '');
+
+    if (req.method !== 'POST') {
+        return sendLoginPage(res, 200, query.get('g') || '', '');
+    }
+
+    let body = '';
+    req.on('data', (chunk) => {
+        body += chunk;
+        if (body.length > 4096) req.destroy();
+    });
+    req.on('end', () => {
+        const form = new URLSearchParams(body);
+        const guildId = (form.get('g') || '').trim();
+        const ip = req.socket.remoteAddress || 'unknown';
+
+        if (!/^\w{1,32}$/.test(guildId)) return sendLoginPage(res, 400, '', 'Open the link from the /web link command again.');
+        if (!WebAuth.attemptAllowed(ip, guildId)) {
+            return sendLoginPage(res, 429, guildId, 'Too many attempts. Try again in a few minutes.');
+        }
+
+        const record = WebAuth.passwordRecord(theClient, guildId);
+        if (!record || !WebAuth.verifyPassword(form.get('password') || '', record)) {
+            WebAuth.attemptFailed(ip, guildId);
+            return sendLoginPage(res, 401, guildId, 'Wrong password.');
+        }
+
+        WebAuth.attemptSucceeded(ip, guildId);
+        const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+        res.writeHead(303, { 'Set-Cookie': WebAuth.loginCookie(theClient, req, guildId) + secure, 'Location': '/timeline' });
+        res.end();
+    });
+}
+
+function escapeHtml(text) {
+    return `${text}`.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function sendLoginPage(res, status, guildId, error) {
+    const safeGuildId = /^\w{1,32}$/.test(guildId) ? guildId : '';
+    const form = safeGuildId ? `
+        <form method="post" action="/login">
+            <input type="hidden" name="g" value="${safeGuildId}" />
+            <input type="password" name="password" placeholder="Password" autofocus required maxlength="128" />
+            <button type="submit">Log in</button>
+        </form>
+        <p class="hint">The password is set in your Discord server with <code>/web password</code>.</p>` : `
+        <p class="hint">Run <code>/web link</code> in your Discord server and open the link it gives you.</p>`;
+
+    res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(`<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>rustplusplus · Log in</title>
+<style>
+    :root { color-scheme: dark; }
+    body { margin: 0; background: #12100e; color: #e6e1d8; font: 14px/1.5 -apple-system, Segoe UI, Roboto, sans-serif;
+        min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+    main { width: 300px; background: #1b1815; border: 1px solid #2c2823; border-radius: 10px; padding: 22px; }
+    h1 { font-size: 16px; margin: 0 0 14px; } h1 b { color: #cd412b; }
+    input[type=password], button { width: 100%; box-sizing: border-box; background: #26221d; color: #e6e1d8;
+        border: 1px solid #3a352e; border-radius: 6px; padding: 9px 10px; font: inherit; margin-bottom: 10px; }
+    button { background: #cd412b; border-color: #cd412b; color: #fff; cursor: pointer; }
+    .hint { font-size: 12px; color: #8a8377; margin: 4px 0 0; } .error { color: #ff7a66; font-size: 13px; margin: 0 0 10px; }
+    code { background: #26221d; padding: 1px 5px; border-radius: 4px; }
+</style></head>
+<body><main>
+    <h1><b>rustplusplus</b> · Web UI</h1>
+    ${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}${form}
+</main></body></html>`);
+}
+
+/* Close the live connections of a guild's password sessions (its password was changed or removed). */
+function dropSessions(guildId) {
+    if (!wss) return;
+    for (const ws of wss.clients) {
+        if (ws._access && !ws._access.all && ws._access.guilds.has(`${guildId}`)) ws.close(4401, 'login required');
     }
 }
 
@@ -254,7 +364,7 @@ function broadcast(guildId, snapshot) {
 
     const payload = JSON.stringify({ type: 'update', ...snapshot });
     for (const ws of wss.clients) {
-        if (ws.readyState === 1 /* OPEN */) {
+        if (ws.readyState === 1 /* OPEN */ && WebAuth.canSee(ws._access, guildId)) {
             try { ws.send(payload); } catch (e) { /* ignore */ }
         }
     }
@@ -302,4 +412,4 @@ function buildSnapshot(rustplus, teamInfo, mapMarkers) {
     };
 }
 
-module.exports = { start, broadcast, buildSnapshot, hasClients };
+module.exports = { start, broadcast, buildSnapshot, hasClients, dropSessions };

@@ -24,6 +24,10 @@ module.exports = {
         pollingIntervalMs: process.env.RPP_POLLING_INTERVAL || 10000,
         showCallStackError: process.env.RPP_LOG_CALL_STACK || false,
         reconnectIntervalMs: process.env.RPP_RECONNECT_INTERVAL || 15000,
+        teamHistoryEnabled: process.env.RPP_TEAM_HISTORY !== 'false', /* Record team member positions (data/teamHistory.sqlite) */
+        teamHistoryMinDistance: Number(process.env.RPP_TEAM_HISTORY_MIN_DISTANCE) || 3, /* Meters a member must move before a new point is stored */
+        teamHistoryRetentionDays: process.env.RPP_TEAM_HISTORY_RETENTION_DAYS !== undefined ?
+            Number(process.env.RPP_TEAM_HISTORY_RETENTION_DAYS) : 45, /* Wipes idle for longer are deleted, 0 keeps everything */
     },
     discord: {
         username: process.env.RPP_DISCORD_USERNAME || 'localrustplusjs_version',

@@ -26,6 +26,7 @@ const SmartSwitchHandler = require('../handlers/smartSwitchHandler.js');
 const StorageMonitorHandler = require('../handlers/storageMonitorHandler.js');
 const Team = require('../structures/Team');
 const TeamHandler = require('../handlers/teamHandler.js');
+const TeamHistoryHandler = require('../handlers/teamHistoryHandler.js');
 const Time = require('../structures/Time');
 const TimeHandler = require('../handlers/timeHandler.js');
 const VendingMachines = require('../handlers/vendingMachineHandler.js');
@@ -57,6 +58,7 @@ module.exports = {
     handlers: async function (rustplus, client, info, mapMarkers, teamInfo, time) {
         await TeamHandler.handler(rustplus, client, teamInfo.teamInfo);
         rustplus.team.updateTeam(teamInfo.teamInfo);
+        TeamHistoryHandler.record(rustplus, info.info, teamInfo.teamInfo);
 
         await SmartSwitchHandler.handler(rustplus, client, time.time);
         TimeHandler.handler(rustplus, client, time.time);

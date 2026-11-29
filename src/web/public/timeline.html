@@ -112,6 +112,8 @@
             <label><input type="checkbox" id="showTrails" checked /> Trails</label>
             <label><input type="checkbox" id="showDeaths" checked /> Death markers</label>
             <label><input type="checkbox" id="showLabels" checked /> Player names</label>
+            <h4 style="margin-top:10px">Timeline bar</h4>
+            <label><input type="checkbox" id="showRows" checked /> One row per player</label>
             <div id="layerPlayersBox">
                 <h4>Players</h4>
                 <div id="layerPlayers"></div>
@@ -630,7 +632,12 @@ function drawAvatar(mem, s) {
 
 /* ---------- activity strip (also the scrubber) ---------- */
 
-function stripHeight() { return wide ? 16 : Math.max(28, stripRows.length * 9 + 12); }
+const ROW_HEIGHT = 12, NAME_GUTTER = 96;
+
+/* One row per player (with the name in a gutter on the left), or everything folded into one row. */
+function stripPerPlayer() { return $('showRows').checked; }
+function stripGutter() { return stripPerPlayer() ? NAME_GUTTER : 0; }
+function stripHeight() { return stripPerPlayer() ? Math.max(28, stripRows.length * ROW_HEIGHT + 10) : 16; }
 
 function drawStrip() {
     const w = strip.width / dpr(), h = strip.height / dpr();
@@ -638,11 +645,20 @@ function drawStrip() {
     sctx.clearRect(0, 0, w, h);
     if (!wipe) return;
     const span = Math.max(1, range.to - range.from);
-    const X = (ts) => (ts - range.from) / span * w;
+    const perPlayer = stripPerPlayer(), gutter = stripGutter();
+    const X = (ts) => gutter + (ts - range.from) / span * (w - gutter);
 
     stripRows.forEach((mem, row) => {
-        if (wide && !mem.visible) return;
-        const y = wide ? 5 : 6 + row * 9;        /* map-only mode: one combined row */
+        if (!perPlayer && !mem.visible) return;
+        const y = perPlayer ? 6 + row * ROW_HEIGHT : 5;
+        if (perPlayer) {
+            sctx.globalAlpha = mem.visible ? 1 : 0.3;
+            sctx.fillStyle = mem.color;
+            sctx.font = '10px sans-serif'; sctx.textBaseline = 'middle';
+            let label = mem.name;
+            while (label.length > 1 && sctx.measureText(label).width > gutter - 10) label = label.slice(0, -1);
+            sctx.fillText(label === mem.name ? label : label + '…', 2, y + 3);
+        }
         sctx.globalAlpha = mem.visible ? 1 : 0.2;
         sctx.fillStyle = mem.color;
         for (let j = 0; j < mem.ts.length; j++) {
@@ -657,15 +673,15 @@ function drawStrip() {
         sctx.fillStyle = '#e53935';
         for (const ts of mem.deathTs) if (ts >= range.from && ts <= range.to) sctx.fillRect(X(ts) - 1, y - 2, 2, 9);
     });
-    sctx.globalAlpha = 1;
+    sctx.globalAlpha = 1; sctx.textBaseline = 'alphabetic';
     sctx.fillStyle = '#fff';
     sctx.fillRect(X(t) - 1, 0, 2, h);
 }
 
 function seekFromStrip(e) {
     if (!wipe) return;
-    const r = strip.getBoundingClientRect();
-    const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+    const r = strip.getBoundingClientRect(), gutter = stripGutter();
+    const f = Math.min(1, Math.max(0, (e.clientX - r.left - gutter) / Math.max(1, r.width - gutter)));
     setTime(range.from + f * (range.to - range.from));
 }
 
@@ -826,10 +842,11 @@ const toggleLayers = (open) => {
 };
 $('layersBtn').addEventListener('click', () => toggleLayers());
 try { if (localStorage.getItem('timeline.layersOpen') === '1') toggleLayers(true); } catch (e) { /* no storage */ }
-for (const id of ['showNames', 'showGrid', 'showTrails', 'showDeaths', 'showLabels']) {
+for (const id of ['showNames', 'showGrid', 'showTrails', 'showDeaths', 'showLabels', 'showRows']) {
     try { const saved = localStorage.getItem('timeline.' + id); if (saved !== null) $(id).checked = saved === '1'; } catch (e) { /* no storage */ }
     $(id).addEventListener('change', () => {
         try { localStorage.setItem('timeline.' + id, $(id).checked ? '1' : '0'); } catch (e) { /* no storage */ }
+        if (id === 'showRows') layoutChanged();
         dirty = true;
     });
 }
@@ -837,7 +854,15 @@ $('follow').addEventListener('change', () => { dirty = true; });
 window.addEventListener('resize', () => { fitView(); });
 
 let scrubbing = false;
-strip.addEventListener('mousedown', (e) => { scrubbing = true; seekFromStrip(e); });
+strip.addEventListener('mousedown', (e) => {
+    const r = strip.getBoundingClientRect();
+    if (stripPerPlayer() && e.clientX - r.left < stripGutter()) {       /* a name in the gutter: pick that player */
+        const mem = stripRows[Math.floor((e.clientY - r.top - 3) / ROW_HEIGHT)];
+        if (mem) selectPlayer(mem, e.shiftKey || e.metaKey || e.ctrlKey);
+        return;
+    }
+    scrubbing = true; seekFromStrip(e);
+});
 window.addEventListener('mousemove', (e) => { if (scrubbing) seekFromStrip(e); });
 
 let dragging = false, moved = false, lastX = 0, lastY = 0;

@@ -20,6 +20,7 @@
     only the address and handshake differ.
 */
 
+const Fs = require('fs');
 const Path = require('path');
 
 const InstanceUtils = require('./instanceUtils.js');
@@ -33,6 +34,31 @@ const PROTO_PATH = Path.join(LIB_DIR, 'rustplus.proto');
 const RELAY_HOST = 'companion-rust.facepunch.com';
 const RELAY_ORIGIN = 'https://app.playrust.com';
 const RELAY_SUBPROTOCOL = 'rustplus.auth.v1';
+
+/*
+    Entity ids (smart switches, alarms, storage monitors) are 64-bit on the server, but the library's
+    proto still declares them as uint32. Ids above 4294967295 were then truncated when sent, so the
+    server answered not_found, and broadcasts for them carried the wrong id. Read them as uint64.
+*/
+function loadProto() {
+    return Fs.promises.readFile(PROTO_PATH, 'utf8').then((source) => {
+        return protobuf.parse(source.replace(/\buint32(\s+entityId\s*=)/g, 'uint64$1')).root;
+    });
+}
+
+/* A decoded uint64 is a Long object. The rest of the bot expects a plain number, as before; ids too
+   large for one become a decimal string (they are only used as keys and in template strings). */
+function plainId(id) {
+    if (id === null || typeof id !== 'object' || typeof id.toString !== 'function') return id;
+    const str = id.toString();
+    return Number.isSafeInteger(Number(str)) ? Number(str) : str;
+}
+
+function normaliseMessage(message) {
+    const changed = message.broadcast ? message.broadcast.entityChanged : null;
+    if (changed && changed.entityId !== undefined) changed.entityId = plainId(changed.entityId);
+    return message;
+}
 
 function b64url(str) {
     return Buffer.from(str, 'utf8').toString('base64')
@@ -101,7 +127,7 @@ function resolve(guildId, serverIp, appPort, steamId) {
 }
 
 function connect(rustplus, relay) {
-    protobuf.load(PROTO_PATH).then((root) => {
+    loadProto().then((root) => {
         /* make sure existing connection is disconnected before connecting again */
         if (rustplus.websocket) rustplus.disconnect();
 
@@ -136,7 +162,7 @@ function connect(rustplus, relay) {
                 if (result) return;
             }
 
-            rustplus.emit('message', rustplus.AppMessage.decode(data));
+            rustplus.emit('message', normaliseMessage(rustplus.AppMessage.decode(data)));
         });
 
         rustplus.websocket.on('close', () => {
@@ -173,4 +199,4 @@ function pairingAddress(instance, body) {
     return { serverIp: 'relay', appPort: `${body.id}`, serverId: `relay-${body.id}` };
 }
 
-module.exports = { resolve, connect, pairingAddress, normaliseAuthToken, parseAuthToken };
+module.exports = { resolve, connect, pairingAddress, normaliseAuthToken, parseAuthToken, loadProto, plainId };

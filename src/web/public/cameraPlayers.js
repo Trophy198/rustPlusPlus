@@ -190,8 +190,6 @@ export class PlayerFigure {
         this.shared = shared;
         this.state = state;
         this.object = new THREE.Group();
-        /* The player's models look along +z; everything else in the view looks along -z. */
-        this.object.rotation.y = Math.PI;
         this.skeletons = [];            /* per loaded piece: bones in rig order (or undefined) */
         this.params = new Float32Array(shared.data.animator.params.length);
         this.phase = [0, 0];            /* how far along the body and the hands animation are, 0..1 */

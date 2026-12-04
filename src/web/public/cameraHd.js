@@ -10,9 +10,11 @@
     It draws on a transparent canvas that lies over the ray picture, so everything there is no
     model for yet (the ground, rocks, trees) still shows in the coarse picture underneath.
 
-    Coordinates: the feed uses Unity's (left-handed, z forward). The models are stored the glTF way,
-    which is Unity with z negated. So a position (x, y, z) becomes (x, y, -z) and a rotation
-    quaternion (x, y, z, w) becomes (-x, -y, z, w).
+    Coordinates: the feed uses Unity's (left-handed, z forward). Here z is negated: a position
+    (x, y, z) becomes (x, y, -z) and a rotation quaternion (x, y, z, w) becomes (-x, -y, z, w).
+    The models are stored the glTF way, which is Unity with x negated instead (they look along
+    +z), so a model is turned half a circle on top of its rotation (see modelRotation). Checked
+    against the distances of the ray picture: triangle foundations and rocks only fit this way.
 
     Players are put together and animated in cameraPlayers.js. The sun casts shadows over the
     ground in front of the camera; the shadow map is drawn again only when something moved.
@@ -46,10 +48,16 @@ async function fetchJson(url, options) {
     return response.json();
 }
 
-/* Unity rotation in degrees (applied z, then x, then y) -> quaternion in the models' space. */
+/* Unity rotation in degrees (applied z, then x, then y) -> quaternion in the view's space. */
 function rotationFromUnity(x, y, z, scale = DEGREES) {
     const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(x * scale, y * scale, z * scale, 'YXZ'));
     return q.set(-q.x, -q.y, q.z, q.w);
+}
+
+/* The same for placing a model, which looks the other way round (see the top of the file). */
+const HALF_TURN = new THREE.Quaternion(0, 1, 0, 0);
+function modelRotation(x, y, z) {
+    return rotationFromUnity(x, y, z).multiply(HALF_TURN);
 }
 
 /* Loads prefab descriptions and models, each only once. */
@@ -570,7 +578,7 @@ class Forest {
                 const key = `${tree.prefab}|${detail}|${biome}|${shade}`;
                 let kind = kinds.get(key);
                 if (!kind) { kind = { prefab: tree.prefab, detail: detail, biome: biome, shade: shade, matrices: [] }; kinds.set(key, kind); }
-                matrix.compose(position, rotationFromUnity(0, tree.yaw, 0), scale.setScalar(tree.scale || 1));
+                matrix.compose(position, modelRotation(0, tree.yaw, 0), scale.setScalar(tree.scale || 1));
                 kind.matrices.push(matrix.clone());
             }
         }
@@ -765,7 +773,7 @@ export class HdView {
             }).catch(() => null);
             if (!model || this.worldKey !== key) return;
             model.position.copy(position);
-            model.quaternion.copy(rotationFromUnity(float(3), float(4), float(5)));
+            model.quaternion.copy(modelRotation(float(3), float(4), float(5)));
             model.scale.set(float(6), float(7), float(8));
             group.add(model);
             this.shadowsChanged = true;
@@ -863,7 +871,7 @@ export class HdView {
         const before = entry.target, turned = entry.group.quaternion.clone();
         entry.target = new THREE.Vector3(data.p[0], data.p[1], -data.p[2]);
         const rotation = data.r || [0, 0, 0];
-        entry.group.quaternion.copy(rotationFromUnity(rotation[0], rotation[1], rotation[2]));
+        entry.group.quaternion.copy(modelRotation(rotation[0], rotation[1], rotation[2]));
         entry.group.scale.setScalar(data.s || 1);
         if (!before || before.distanceToSquared(entry.target) > 1e-6 || Math.abs(turned.dot(entry.group.quaternion)) < 0.999999) this.shadowsChanged = true;
         if (!entry.placed) { entry.group.position.copy(entry.target); entry.placed = true; }

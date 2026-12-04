@@ -433,6 +433,14 @@ class Feed {
             if (entity.player) {
                 out.player = { pose: entity.player.pose || 0 };
                 if (entity.player.skinSet) out.player.skinSet = entity.player.skinSet;
+                /* For the player's model in the 3D view: body parts, what the body is doing
+                   (bits: 1 ducked, 32 on a ladder, 128 aiming, 1024 relaxed, 4096 crawling),
+                   the kind of seat, how deep in water, how far the head is tilted. */
+                if ((entity.player.bodyParts || []).length > 0) out.player.parts = entity.player.bodyParts.map((part) => Number(part));
+                if (entity.player.modelFlags) out.player.flags = entity.player.modelFlags;
+                if (entity.player.mountPose) out.player.mount = entity.player.mountPose;
+                if (entity.player.waterLevel) out.player.water = round(entity.player.waterLevel, 2);
+                if (entity.player.lookPitch) out.player.look = round(entity.player.lookPitch, 1);
                 if ((entity.player.wearing || []).length > 0) out.player.items = entity.player.wearing.map((itemId) => Number(itemId));
                 const wearing = (entity.player.wearing || []).map((itemId) => this.itemName(itemId)).filter(Boolean);
                 if (wearing.length > 0) out.player.wearing = wearing;

@@ -125,7 +125,7 @@ function handleRequest(req, res) {
     if (url === '/camera' || url === '/camera.html') {
         return streamFile(res, Path.join(PUBLIC_DIR, 'camera.html'), 'text/html; charset=utf-8');
     }
-    if (url === '/cameraRays.js' || url === '/cameraHd.js') {
+    if (url === '/cameraRays.js' || url === '/cameraHd.js' || url === '/cameraPlayers.js') {
         return streamFile(res, Path.join(PUBLIC_DIR, url.slice(1)), 'text/javascript; charset=utf-8');
     }
     /* three.js and its loaders, used by the 3D camera view. */

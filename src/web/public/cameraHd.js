@@ -13,12 +13,16 @@
     Coordinates: the feed uses Unity's (left-handed, z forward). The models are stored the glTF way,
     which is Unity with z negated. So a position (x, y, z) becomes (x, y, -z) and a rotation
     quaternion (x, y, z, w) becomes (-x, -y, z, w).
+
+    Players are put together and animated in cameraPlayers.js. The sun casts shadows over the
+    ground in front of the camera; the shadow map is drawn again only when something moved.
 */
 
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { PlayerAssets, PlayerFigure } from './cameraPlayers.js';
 
 const ASSET_BASE = 'https://files.facepunch.com/rustplus/';
 const ASSET_BRANCH = 'staging';             /* the only branch the asset store has an index for */
@@ -151,11 +155,21 @@ class Assets {
             this.loading++;
             model = this.schedule(async () => {
                 const gltf = await this.loader.loadAsync(ASSET_BASE + url);
-                /* Some meshes exist only to cast a shadow: never draw those. */
+                /* Some meshes exist only to cast a shadow (a simpler shape than what is drawn),
+                   and some materials say that they cast none. */
                 gltf.scene.traverse((node) => {
                     if (!node.isMesh) return;
                     const materials = Array.isArray(node.material) ? node.material : [node.material];
-                    if (materials.some((m) => m && m.userData && m.userData.gltfExtensions && m.userData.gltfExtensions.RUST_shadowOnly)) node.visible = false;
+                    const marked = (name) => materials.some((m) => m && m.userData && m.userData.gltfExtensions && m.userData.gltfExtensions[name]);
+                    if (marked('RUST_shadowOnly')) {
+                        node.material = SHADOW_ONLY;
+                        node.userData.shadowOnly = true;
+                        node.castShadow = true;
+                    }
+                    else {
+                        node.castShadow = !marked('RUST_noShadow');
+                        node.receiveShadow = true;
+                    }
                 });
                 return gltf.scene;
             }).then((scene) => {
@@ -242,6 +256,30 @@ class Assets {
     type has a tiling texture and a tint per biome; the shader mixes them the way the cell says.
 */
 const BIOMES = ['Arid', 'Temperate', 'Tundra', 'Arctic', 'Jungle'];
+
+/*
+    The material of meshes that only cast a shadow. They take part in a frame only when the shadow
+    map is drawn again (`visible`), and in the picture itself they are then drawn with nothing in
+    them: their geometry is emptied for the moment and filled again after the frame.
+*/
+const SHADOW_ONLY = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false });
+const emptied = [];
+SHADOW_ONLY.visible = false;
+SHADOW_ONLY.onBeforeRender = (renderer, scene, camera, geometry) => {
+    if (geometry.userData.kept) return;
+    geometry.userData.kept = [geometry.drawRange.start, geometry.drawRange.count];
+    geometry.setDrawRange(0, 0);
+    emptied.push(geometry);
+};
+function refill() {
+    for (const geometry of emptied) { geometry.setDrawRange(geometry.userData.kept[0], geometry.userData.kept[1]); geometry.userData.kept = null; }
+    emptied.length = 0;
+}
+const SHADOW_SPAN = 90;             /* metres from the middle of the shadowed area to its edge */
+const SHADOW_REACH = SHADOW_SPAN * 1.6; /* nothing farther from the camera than this lies in the shadowed area */
+const SHADOW_SIZE = 2048;           /* shadow map, pixels across */
+const SHADOW_INTERVAL = 100;        /* at most one new shadow map per this many ms */
+const SUN_DISTANCE = 400;
 const GROUND_LAYERS = 8;
 
 class Landscape {
@@ -400,7 +438,9 @@ class Landscape {
         const z0 = metres(near.z) + margin, z1 = metres(near.z + near.count - 1) - margin;
         const inside = (ax, az, bx, bz) => ax >= x0 && bx <= x1 && az >= z0 && bz <= z1;
 
-        this.group.add(new THREE.Mesh(this.geometry(world, near, 0, null), this.material(world, near.ground, layers)));
+        const ground = new THREE.Mesh(this.geometry(world, near, 0, null), this.material(world, near.ground, layers));
+        ground.receiveShadow = true;
+        this.group.add(ground);
         this.group.add(new THREE.Mesh(this.geometry(world, far, -2, inside), this.material(world, far.ground, layers)));
 
         const water = new THREE.Mesh(new THREE.PlaneGeometry(size * 6, size * 6),
@@ -525,9 +565,11 @@ class Forest {
             for (const tree of trees) {
                 position.set(tree.x, tree.y, -tree.z);
                 const detail = view.detail(position), biome = view.biomeAt ? view.biomeAt(tree.x, tree.z) : 'temperate';
-                const key = `${tree.prefab}|${detail}|${biome}`;
+                /* Only trees that can stand in the shadowed area cast shadows. */
+                const shade = position.distanceToSquared(view.pose.position) < SHADOW_REACH * SHADOW_REACH;
+                const key = `${tree.prefab}|${detail}|${biome}|${shade}`;
                 let kind = kinds.get(key);
-                if (!kind) { kind = { prefab: tree.prefab, detail: detail, biome: biome, matrices: [] }; kinds.set(key, kind); }
+                if (!kind) { kind = { prefab: tree.prefab, detail: detail, biome: biome, shade: shade, matrices: [] }; kinds.set(key, kind); }
                 matrix.compose(position, rotationFromUnity(0, tree.yaw, 0), scale.setScalar(tree.scale || 1));
                 kind.matrices.push(matrix.clone());
             }
@@ -541,7 +583,10 @@ class Forest {
             template.updateMatrixWorld(true);
             template.traverse((node) => {
                 if (!node.isMesh || !node.visible) return;
+                if (node.userData.shadowOnly && !kind.shade) return;
                 const mesh = new THREE.InstancedMesh(node.geometry, node.material, kind.matrices.length);
+                mesh.castShadow = kind.shade && node.castShadow;
+                mesh.receiveShadow = node.receiveShadow;
                 kind.matrices.forEach((tree, i) => mesh.setMatrixAt(i, placed.multiplyMatrices(tree, node.matrixWorld)));
                 mesh.instanceMatrix.needsUpdate = true;
                 next.add(mesh);
@@ -551,6 +596,7 @@ class Forest {
 
         this.empty(this.group);
         this.group.add(...next.children);
+        view.shadowsChanged = true;
         view.report();
     }
 
@@ -570,6 +616,7 @@ function standIn() {
     const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.2, 0.42, 4, 10), material); torso.position.y = 1.18;
     const head = new THREE.Mesh(new THREE.SphereGeometry(0.115, 14, 10), material); head.position.y = 1.66;
     group.add(legs, torso, head);
+    for (const part of group.children) part.castShadow = true;
     return group;
 }
 
@@ -587,12 +634,26 @@ export class HdView {
         this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
         this.renderer.toneMappingExposure = 1;
 
+        /* Shadows are drawn again only when something that casts one has changed. */
+        this.renderer.shadowMap.enabled = true;
+        this.renderer.shadowMap.autoUpdate = false;
+        this.shadowsChanged = true;
+        this.shadowTime = 0;
+
         this.assets = new Assets(this.renderer);
+        this.players = new PlayerAssets(this.assets, ASSET_BASE);
         this.scene = new THREE.Scene();
         this.camera = new THREE.PerspectiveCamera(REFERENCE_FOV, 16 / 9, 0.1, 1200);
         this.camera.rotation.order = 'YXZ';
 
         this.sun = new THREE.DirectionalLight(0xffffff, 3);
+        this.sunDirection = new THREE.Vector3(0.3, 0.9, 0.3).normalize();
+        this.sun.castShadow = true;
+        this.sun.shadow.mapSize.set(SHADOW_SIZE, SHADOW_SIZE);
+        this.sun.shadow.bias = -0.00008;
+        this.sun.shadow.normalBias = 0.1;
+        Object.assign(this.sun.shadow.camera, { left: -SHADOW_SPAN, right: SHADOW_SPAN, top: SHADOW_SPAN, bottom: -SHADOW_SPAN, near: 1, far: SUN_DISTANCE * 2 });
+        this.sun.shadow.camera.updateProjectionMatrix();
         this.sky = new THREE.HemisphereLight(0xbcd4ff, 0x6b5a45, 1);
         this.scene.add(this.sun, this.sun.target, this.sky);
         this.scene.environment = this.skyReflection();
@@ -615,6 +676,7 @@ export class HdView {
 
         this.entities = new Map();      /* entity id -> { data, group, key, build } */
         this.pose = null;               /* where the camera should be */
+        this.detailed = null;           /* the direction levels of detail were last chosen for */
         this.placed = false;
         this.enabled = true;
         this.hour = -1;
@@ -683,6 +745,7 @@ export class HdView {
             this.camera.updateProjectionMatrix();
             const hour = this.hour; this.hour = -1; this.light(hour < 0 ? 12 : hour);
             this.biomeAt = biomeLookup(world);
+            this.shadowsChanged = true;
             this.forest.schedule();
             this.mapPrefabs(world, group, key);
             /* Entities were built before the biome was known: rebuild the ones it matters for. */
@@ -705,6 +768,7 @@ export class HdView {
             model.quaternion.copy(rotationFromUnity(float(3), float(4), float(5)));
             model.scale.set(float(6), float(7), float(8));
             group.add(model);
+            this.shadowsChanged = true;
         };
         for (let i = 0; i < at.count && this.worldKey === key; i += 12) {
             await Promise.all([...Array(Math.min(12, at.count - i)).keys()].map((k) => place(i + k)));
@@ -727,9 +791,11 @@ export class HdView {
     reset() {
         this.dropWorld();
         this.forest.clear();
-        for (const entry of this.entities.values()) this.scene.remove(entry.group);
+        for (const entry of this.entities.values()) { this.scene.remove(entry.group); if (entry.figure) entry.figure.dispose(); }
         this.entities.clear();
+        this.shadowsChanged = true;
         this.pose = null;
+        this.detailed = null;
         this.placed = false;
         this.report();
     }
@@ -748,6 +814,10 @@ export class HdView {
             quaternion: rotationFromUnity(message.rotation[0], message.rotation[1], message.rotation[2], 1),
             fov: message.fov || REFERENCE_FOV
         };
+        this.pose.forward = new THREE.Vector3(0, 0, -1).applyQuaternion(this.pose.quaternion);
+        /* Zoomed in, only what is in the picture needs more detail, so turning the camera changes what does. */
+        const turned = this.pose.fov < REFERENCE_FOV - 1 && this.detailed && this.pose.forward.angleTo(this.detailed) > this.pose.fov * DEGREES * 0.4;
+        if (!this.detailed || zoomed || turned) this.detailed = this.pose.forward.clone();
         if (message.hour !== undefined) this.light(message.hour);
 
         if (message.all) {
@@ -756,7 +826,7 @@ export class HdView {
         }
         for (const entity of message.entities || []) this.upsert(entity);
         for (const id of message.removed || []) this.remove(id);
-        if (zoomed) {
+        if (zoomed || turned) {
             for (const entry of this.entities.values()) this.upsert(entry.data);
             this.forest.schedule();
         }
@@ -767,8 +837,10 @@ export class HdView {
         const entry = this.entities.get(id);
         if (!entry) return;
         entry.build++;
+        if (entry.figure) entry.figure.dispose();
         this.scene.remove(entry.group);
         this.entities.delete(id);
+        this.shadowsChanged = true;
     }
 
     upsert(data) {
@@ -778,23 +850,57 @@ export class HdView {
             this.entities.set(data.id, entry);
             this.scene.add(entry.group);
         }
+        /* A player's speed is not in the feed: take it from how far the player got since the last update. */
+        if (data.player) {
+            const now = performance.now(), seconds = (now - (entry.seen || 0)) / 1000;
+            if (entry.seen && seconds > 0.02 && seconds < 1) {
+                entry.velocity = [(data.p[0] - entry.data.p[0]) / seconds, (data.p[2] - entry.data.p[2]) / seconds];
+            }
+            entry.seen = now;
+        }
         entry.data = data;
 
+        const before = entry.target, turned = entry.group.quaternion.clone();
         entry.target = new THREE.Vector3(data.p[0], data.p[1], -data.p[2]);
         const rotation = data.r || [0, 0, 0];
         entry.group.quaternion.copy(rotationFromUnity(rotation[0], rotation[1], rotation[2]));
         entry.group.scale.setScalar(data.s || 1);
+        if (!before || before.distanceToSquared(entry.target) > 1e-6 || Math.abs(turned.dot(entry.group.quaternion)) < 0.999999) this.shadowsChanged = true;
         if (!entry.placed) { entry.group.position.copy(entry.target); entry.placed = true; }
 
         const key = data.player ? 'player' : `${data.prefab}|${data.grade}|${data.skin}|${data.ms}|${this.detail(entry.target)}`;
         if (key !== entry.key) { entry.key = key; this.build(entry); }
+        else if (entry.figure) this.outfit(entry);
+    }
+
+    /* Keep a player's figure in step with the feed: clothes, level of detail, what is in hand. */
+    outfit(entry) {
+        const figure = entry.figure, player = entry.data.player || {};
+        figure.state = entry.data;
+        figure.dress(this.distance(entry.target));
+
+        const held = player.heldPrefab || 0;
+        if (held === entry.held) return;
+        entry.held = held;
+        if (!held) return figure.hold(0);
+        this.assets.prefab(held).then((prefab) => {
+            if (entry.held !== held || entry.figure !== figure) return;
+            figure.hold(held, prefab, (id) => this.assets.instantiate(id, { distance: 0 }).catch(() => null));
+        }).catch(() => {});
     }
 
     /* How far away something counts as for choosing a level of detail: zooming in brings it closer. */
     distance(position) {
         if (!this.pose) return 0;
+        const distance = position.distanceTo(this.pose.position);
         const zoom = Math.tan(this.pose.fov * DEGREES / 2) / Math.tan(REFERENCE_FOV * DEGREES / 2);
-        return position.distanceTo(this.pose.position) * zoom;
+        if (zoom > 0.97 || distance < 15) return distance * Math.min(1, zoom);
+
+        /* Zoomed in: what is outside the picture (with a margin, for turning) stays as far as it is. */
+        const forward = this.detailed || this.pose.forward;
+        const along = (position.x - this.pose.position.x) * forward.x + (position.y - this.pose.position.y) * forward.y + (position.z - this.pose.position.z) * forward.z;
+        const margin = Math.min(1.4, this.pose.fov * DEGREES * 1.6 + 0.1);
+        return along > distance * Math.cos(margin) ? distance * zoom : distance;
     }
 
     /* Coarse steps, so a model is rebuilt only when it would really change. */
@@ -807,7 +913,18 @@ export class HdView {
         const build = ++entry.build, data = entry.data;
         let model = null;
         try {
-            if (data.player) model = standIn();
+            if (data.player) {
+                try {
+                    await this.players.open();
+                    if (entry.build !== build) return;
+                    if (entry.figure) entry.figure.dispose();
+                    entry.figure = new PlayerFigure(this.players, data, this.distance(entry.target));
+                    entry.held = 0;
+                    this.outfit(entry);
+                    model = entry.figure.object;
+                }
+                catch (e) { console.warn('camera player:', e); entry.figure = null; model = standIn(); }
+            }
             else {
                 model = await this.assets.instantiate(data.prefab, {
                     grade: data.grade, skin: data.skin, distance: this.distance(entry.target),
@@ -822,6 +939,7 @@ export class HdView {
         entry.group.clear();
         if (model) entry.group.add(model);
         entry.missing = !model;
+        this.shadowsChanged = true;
         this.report();
     }
 
@@ -830,13 +948,14 @@ export class HdView {
         this.hour = hour;
         const day = daylight(hour), angle = Math.PI * (hour - 6.5) / 13;
 
-        this.sun.position.set(Math.cos(angle), Math.max(0.15, Math.sin(angle)), 0.35).normalize().multiplyScalar(100);
+        this.sunDirection.set(Math.cos(angle), Math.max(0.15, Math.sin(angle)), 0.35).normalize();
+        this.shadowsChanged = true;
         this.sun.color.setHSL(0.09 + 0.03 * day, 0.55 - 0.45 * Math.min(1, day * 1.8), 0.5 + 0.45 * Math.min(1, day * 1.8));
-        this.sun.intensity = day > 0 ? 0.6 + 2.6 * Math.pow(day, 0.6) : 0.5;      /* moonlight */
+        this.sun.intensity = day > 0 ? 0.8 + 3.4 * Math.pow(day, 0.6) : 0.5;      /* moonlight */
         if (day <= 0) this.sun.color.set(0x8fa6d8);
-        this.sky.intensity = 0.7 + 0.65 * day;
+        this.sky.intensity = 0.5 + 0.1 * day;                /* little light in the shade, so that shadows show */
         this.sky.color.set(day > 0 ? 0xbcd4ff : 0x5a6f9c);
-        this.scene.environmentIntensity = 0.2 + 0.8 * day;
+        this.scene.environmentIntensity = 0.2 + 0.3 * day;
 
         /* Sky: deep blue over a pale horizon by day, orange at the edges of the day, dark at night. */
         const glow = Math.max(0, 1 - Math.abs(day - 0.12) / 0.2) * (day > 0 ? 1 : 0);
@@ -877,13 +996,55 @@ export class HdView {
         this.placed = true;
 
         for (const entry of this.entities.values()) {
-            if (entry.target && entry.group.position.distanceToSquared(entry.target) > 1e-6) entry.group.position.lerp(entry.target, ease);
+            if (entry.target && entry.group.position.distanceToSquared(entry.target) > 1e-6) {
+                entry.group.position.lerp(entry.target, ease);
+                this.shadowsChanged = true;
+            }
+            if (entry.figure) {
+                /* Which way the player moves, as the player sees it. A player who is not reported any more stands still. */
+                const still = now - (entry.seen || 0) > 500, velocity = still || !entry.velocity ? [0, 0] : entry.velocity;
+                const yaw = ((entry.data.r || [0, 0, 0])[1] || 0) * DEGREES, sin = Math.sin(yaw), cos = Math.cos(yaw);
+                entry.figure.update(dt, {
+                    forward: velocity[0] * sin + velocity[1] * cos,
+                    right: velocity[0] * cos - velocity[1] * sin,
+                    speed: Math.hypot(velocity[0], velocity[1])
+                });
+                if (!entry.figure.lying) this.shadowsChanged = true;
+            }
         }
         this.dome.position.copy(this.camera.position);
-        this.sun.target.position.copy(this.camera.position);
-        this.sun.position.add(this.camera.position);
+        SHADOW_ONLY.visible = this.aimSun(now);
         this.renderer.render(this.scene, this.camera);
-        this.sun.position.sub(this.camera.position);
+        refill();
+    }
+
+    /*
+        The shadow map covers a square of ground in front of the camera. It moves in whole pixels of
+        the map, so that shadows do not crawl when the camera turns, and it is drawn again only
+        when something changed, and not more often than a few times a second. Says whether it will be.
+    */
+    aimSun(now) {
+        const forward = this.camera.getWorldDirection(new THREE.Vector3());
+        forward.y = 0;
+        if (forward.lengthSq() > 1e-6) forward.normalize();
+        const middle = this.camera.position.clone().addScaledVector(forward, SHADOW_SPAN * 0.6);
+
+        const toSun = this.sunDirection;
+        const right = new THREE.Vector3(0, 1, 0).cross(toSun).normalize(), up = toSun.clone().cross(right);
+        const pixel = 2 * SHADOW_SPAN / SHADOW_SIZE;
+        const a = Math.round(middle.dot(right) / pixel) * pixel, b = Math.round(middle.dot(up) / pixel) * pixel, c = Math.round(middle.dot(toSun) / 8) * 8;
+        const target = new THREE.Vector3().addScaledVector(right, a).addScaledVector(up, b).addScaledVector(toSun, c);
+
+        if (target.distanceToSquared(this.sun.target.position) > 1e-8 || this.sun.position.distanceToSquared(target.clone().addScaledVector(toSun, SUN_DISTANCE)) > 1e-6) {
+            this.sun.target.position.copy(target);
+            this.sun.position.copy(target).addScaledVector(toSun, SUN_DISTANCE);
+            this.shadowsChanged = true;
+        }
+        if (!this.shadowsChanged || now - this.shadowTime < SHADOW_INTERVAL) return false;
+        this.shadowsChanged = false;
+        this.shadowTime = now;
+        this.renderer.shadowMap.needsUpdate = true;
+        return true;
     }
 
     dispose() {

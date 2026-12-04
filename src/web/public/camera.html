@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>rustplusplus · Cameras</title>
+<style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+        margin: 0; background: #12100e; color: #e6e1d8;
+        font: 14px/1.4 -apple-system, Segoe UI, Roboto, sans-serif;
+        display: flex; flex-direction: column; height: 100vh; overflow: hidden;
+    }
+    header {
+        display: flex; align-items: center; gap: 14px; padding: 8px 14px;
+        background: #1b1815; border-bottom: 1px solid #2c2823; flex: 0 0 auto;
+    }
+    header b { color: #cd412b; }
+    header .sep { color: #4a453d; }
+    header a { color: #8a8377; text-decoration: none; }
+    header a:hover { color: #e6e1d8; }
+    #status { margin-left: auto; font-size: 12px; color: #8a8377; }
+    select, button, input[type=text] {
+        background: #26221d; color: #e6e1d8; border: 1px solid #3a352e; border-radius: 5px;
+        padding: 4px 8px; font: inherit; font-size: 13px;
+    }
+    button { cursor: pointer; }
+    button:hover { background: #332e27; }
+    button.primary { background: #cd412b; border-color: #cd412b; color: #fff; }
+    button.primary:hover { background: #dd523b; }
+    #main { flex: 1 1 auto; display: flex; min-height: 0; }
+    #side {
+        flex: 0 0 264px; background: #171411; border-right: 1px solid #2c2823;
+        display: flex; flex-direction: column; min-height: 0;
+    }
+    .block { padding: 10px 12px; border-bottom: 1px solid #2c2823; }
+    .block h3 { margin: 0 0 8px; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: #8a8377; }
+    #watchRow { display: flex; gap: 6px; }
+    #camId { flex: 1 1 auto; min-width: 0; }
+    #saved { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .chip {
+        display: inline-flex; align-items: center; gap: 4px; background: #26221d; border: 1px solid #3a352e;
+        border-radius: 12px; padding: 2px 4px 2px 10px; font-size: 12px; cursor: pointer; max-width: 100%;
+    }
+    .chip.on { border-color: #cd412b; color: #fff; }
+    .chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chip i { font-style: normal; color: #6b655b; padding: 0 5px; border-radius: 8px; }
+    .chip i:hover { color: #e6e1d8; background: #3a352e; }
+    label.opt { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 2px 0; cursor: pointer; }
+    #seen { overflow-y: auto; flex: 1 1 auto; padding: 4px 0 10px; }
+    #seen h3 { margin: 10px 12px 4px; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: #8a8377; }
+    .row { display: flex; align-items: baseline; gap: 8px; padding: 4px 12px; font-size: 13px; }
+    .row .what { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .row .dist { flex: 0 0 auto; color: #8a8377; font-size: 12px; font-variant-numeric: tabular-nums; }
+    .row.person .what { color: #ff8a70; font-weight: 600; }
+    .row .sub { display: block; color: #8a8377; font-size: 11px; font-weight: 400; white-space: normal; }
+    .none { padding: 4px 12px; color: #6b655b; font-size: 12px; }
+    #wrap { flex: 1 1 auto; position: relative; min-width: 0; background: #0d0b0a; display: flex; align-items: center; justify-content: center; }
+    #stage { position: relative; }
+    #picture { display: block; image-rendering: pixelated; background: #000; }
+    #overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+    #message {
+        position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+        text-align: center; color: #8a8377; padding: 24px; pointer-events: none;
+    }
+    #message div { max-width: 520px; }
+    #message b { display: block; color: #e6e1d8; font-size: 16px; margin-bottom: 6px; }
+    #hud {
+        position: absolute; left: 10px; bottom: 8px; font-size: 12px; color: #cfc8bb;
+        text-shadow: 0 1px 2px #000; pointer-events: none; font-variant-numeric: tabular-nums;
+    }
+    @media (max-width: 760px) {
+        #main { flex-direction: column-reverse; }
+        #side { flex: 0 0 42%; border-right: 0; border-top: 1px solid #2c2823; }
+    }
+</style>
+</head>
+<body>
+<header>
+    <b>rustplusplus</b><span class="sep">·</span> Cameras
+    <select id="guildSel" title="Discord server"></select>
+    <a href="/">Live Map</a>
+    <a href="/timeline">Team Timeline</a>
+    <span id="status"></span>
+</header>
+<div id="main">
+    <div id="side">
+        <div class="block">
+            <h3>Camera</h3>
+            <div id="watchRow">
+                <input type="text" id="camId" placeholder="Camera identifier" maxlength="64" autocomplete="off" spellcheck="false" />
+                <button id="watchBtn" class="primary">Watch</button>
+            </div>
+            <div id="saved"></div>
+        </div>
+        <div class="block">
+            <label class="opt"><input type="checkbox" id="optLabels" checked /> Name tags on the picture</label>
+            <label class="opt"><input type="checkbox" id="optThings" /> Also tag objects (ore, boxes, ...)</label>
+        </div>
+        <div id="seen"></div>
+    </div>
+    <div id="wrap">
+        <div id="stage">
+            <canvas id="picture" width="320" height="180"></canvas>
+            <canvas id="overlay"></canvas>
+            <div id="hud"></div>
+        </div>
+        <div id="message"><div><b>Pick a camera</b>Type the identifier you gave the CCTV camera in the game and press Watch.</div></div>
+    </div>
+</div>
+
+<script src="/cameraRays.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const picture = $('picture'), overlay = $('overlay'), stage = $('stage'), wrap = $('wrap');
+const pictureCtx = picture.getContext('2d'), overlayCtx = overlay.getContext('2d');
+
+const ERRORS = {
+    player_online: ['Everyone is in the game', 'The game server only shows cameras to players who are not in the game right now, and every account registered with the bot is. It starts by itself when one of them leaves.'],
+    not_found: ['No such camera', 'There is no powered camera with this identifier on the server. Check the identifier and that the camera has power.'],
+    access_denied: ['No access to this camera', 'None of the registered accounts has building privilege where this camera stands.'],
+    no_player: ['Nobody to watch as', 'The registered accounts have no living character on this server. Respawn in the game first.'],
+    no_team: ['No access to this camera', 'None of the registered accounts may use this camera.'],
+    no_account: ['No account can watch', 'Cameras need an account that has a Rust+ login token (/credentials add) and is paired with this server.'],
+    no_account_accepted: ['No account can watch right now', 'Every registered account was turned away by the server. It tries again by itself.'],
+    token_expired: ['Rust+ login expired', 'The Rust+ login token of the registered account has expired. Add the credentials again in Discord.'],
+    update_app: ['The game changed its camera feed', 'The server asked for a newer camera version than this bot speaks. The bot needs an update.'],
+    too_many_feeds: ['Too many cameras open', 'Other cameras are being watched right now. Close one and try again.'],
+    bad_identifier: ['That is not an identifier', 'Type the identifier you gave the camera in the game.'],
+    relay: ['Lost the connection', 'The connection to the Rust+ relay dropped. It tries again by itself.'],
+    timeout: ['The server did not answer', 'It tries again by itself.']
+};
+
+let socket = null, guilds = [], guildId = null, watching = null;
+let frame = null, imageData = null, dirty = false;
+let pose = null;                    /* { fov, position, rotation, hour } of the last view */
+const entities = new Map();
+let listDirty = false;
+
+function savedKey() { return `rpp.cameras.${guildId}`; }
+function loadSaved() {
+    try { const list = JSON.parse(localStorage.getItem(savedKey()) || '[]'); return Array.isArray(list) ? list.filter((x) => typeof x === 'string') : []; }
+    catch (e) { return []; }
+}
+function storeSaved(list) { try { localStorage.setItem(savedKey(), JSON.stringify(list.slice(0, 30))); } catch (e) { /* optional */ } }
+
+function renderSaved() {
+    const box = $('saved');
+    box.textContent = '';
+    for (const id of loadSaved()) {
+        const chip = document.createElement('span');
+        chip.className = 'chip' + (id === watching ? ' on' : '');
+        const name = document.createElement('span');
+        name.textContent = id;
+        const remove = document.createElement('i');
+        remove.textContent = '×';
+        remove.title = 'Forget this camera';
+        chip.append(name, remove);
+        chip.addEventListener('click', (event) => {
+            if (event.target === remove) { storeSaved(loadSaved().filter((x) => x !== id)); renderSaved(); }
+            else watch(id);
+        });
+        box.append(chip);
+    }
+}
+
+function showMessage(title, text) {
+    const box = $('message');
+    box.textContent = '';
+    if (!title) { box.style.display = 'none'; return; }
+    const inner = document.createElement('div'), head = document.createElement('b');
+    head.textContent = title;
+    inner.append(head, document.createTextNode(text || ''));
+    box.append(inner);
+    box.style.display = 'flex';
+}
+
+function layout() {
+    const width = frame ? frame.width : 320, height = frame ? frame.height : 180;
+    const scale = Math.max(1, Math.min(wrap.clientWidth / width, wrap.clientHeight / height));
+    const w = Math.floor(width * scale), h = Math.floor(height * scale);
+    stage.style.width = w + 'px'; stage.style.height = h + 'px';
+    picture.style.width = w + 'px'; picture.style.height = h + 'px';
+    const ratio = window.devicePixelRatio || 1;
+    overlay.width = Math.round(w * ratio); overlay.height = Math.round(h * ratio);
+    dirty = true;
+}
+window.addEventListener('resize', layout);
+
+function resetPicture(width, height) {
+    frame = new CameraRays.Frame(width, height);
+    picture.width = width; picture.height = height;
+    imageData = new ImageData(frame.pixels, width, height);
+    layout();
+}
+
+function send(message) {
+    if (socket && socket.readyState === 1) socket.send(JSON.stringify(message));
+}
+
+function watch(identifier) {
+    identifier = `${identifier || ''}`.trim();
+    if (!identifier || !guildId) return;
+    watching = identifier;
+    $('camId').value = identifier;
+    entities.clear(); pose = null; frame = null; listDirty = true;
+    pictureCtx.clearRect(0, 0, picture.width, picture.height);
+    showMessage('Connecting…', 'Asking the game server for the camera.');
+    send({ type: 'camera:subscribe', guildId: guildId, identifier: identifier });
+    renderSaved();
+    const url = new URL(location.href);
+    url.searchParams.set('g', guildId); url.searchParams.set('c', identifier);
+    history.replaceState(null, '', url);
+}
+
+function onState(message) {
+    if (message.identifier !== watching) return;
+    if (message.state === 'connecting') { showMessage('Connecting…', 'Asking the game server for the camera.'); $('status').textContent = ''; }
+    else if (message.state === 'live') {
+        showMessage(null);
+        $('status').textContent = `live · account …${message.account}` + (message.version >= 2 ? ' · detailed view' : ' · basic view');
+        const list = loadSaved();
+        if (!list.includes(watching)) { list.unshift(watching); storeSaved(list); }
+        renderSaved();
+    }
+    else if (message.state === 'error') {
+        const [title, text] = ERRORS[message.error] || ['The camera could not be opened', `The server answered "${message.error}".`];
+        showMessage(title, text);
+        $('status').textContent = '';
+        entities.clear(); pose = null; listDirty = true; dirty = true;
+    }
+}
+
+function onRays(message) {
+    if (!frame) return;
+    const binary = atob(message.d), data = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) data[i] = binary.charCodeAt(i);
+    try { frame.add({ rayData: data, sampleCount: message.n, sampleOffset: message.o }); dirty = true; }
+    catch (e) { /* a damaged message only costs part of one picture */ }
+}
+
+function onView(message) {
+    pose = { fov: message.fov, position: message.position, rotation: message.rotation, hour: message.hour };
+    if (message.all) {
+        const keep = new Set(message.entities.map((e) => e.id));
+        for (const id of [...entities.keys()]) if (!keep.has(id)) entities.delete(id);
+    }
+    for (const entity of message.entities) entities.set(entity.id, entity);
+    for (const id of message.removed) entities.delete(id);
+    dirty = true; listDirty = true;
+}
+
+/* World position -> picture position (0..1) and distance in front of the camera, or null. */
+function project(p) {
+    if (!pose || !frame) return null;
+    const dx = p[0] - pose.position[0], dy = p[1] - pose.position[1], dz = p[2] - pose.position[2];
+    const yaw = pose.rotation[1], pitch = pose.rotation[0];
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const x = dx * cy - dz * sy, z = dx * sy + dz * cy;
+    const cp = Math.cos(pitch), sp = Math.sin(pitch);
+    const up = dy * cp + z * sp, forward = -dy * sp + z * cp;
+    if (forward <= 0.2) return null;
+    const size = 2 * Math.tan(pose.fov * Math.PI / 360);
+    return { u: 0.5 + x / (forward * size * (frame.width / frame.height)), v: 0.5 - up / (forward * size), distance: forward };
+}
+
+function distanceTo(p) {
+    return pose ? Math.hypot(p[0] - pose.position[0], p[1] - pose.position[1], p[2] - pose.position[2]) : 0;
+}
+
+function label(entity) {
+    if (entity.player) return entity.name || 'Player';
+    return (entity.kind || `#${entity.prefab}`).replace(/[_-]+/g, ' ');
+}
+
+function drawOverlay() {
+    const ctx = overlayCtx, W = overlay.width, H = overlay.height, ratio = window.devicePixelRatio || 1;
+    ctx.clearRect(0, 0, W, H);
+    if (!pose || !frame || !$('optLabels').checked) return;
+    ctx.font = `${12 * ratio}px -apple-system, Segoe UI, Roboto, sans-serif`;
+    ctx.textBaseline = 'bottom';
+
+    const things = $('optThings').checked;
+    const list = [...entities.values()].sort((a, b) => distanceTo(b.p) - distanceTo(a.p));
+    for (const entity of list) {
+        if (!entity.player && !things) continue;
+        const foot = project(entity.p);
+        if (!foot || foot.u < -0.05 || foot.u > 1.05 || foot.v < -0.05 || foot.v > 1.05) continue;
+        const x = foot.u * W, y = foot.v * H;
+
+        if (entity.player) {
+            const head = project([entity.p[0], entity.p[1] + 1.8, entity.p[2]]);
+            const top = head ? head.v * H : y - 20 * ratio;
+            const height = Math.max(6 * ratio, y - top), width = height * 0.45;
+            ctx.strokeStyle = '#ff5a3c'; ctx.lineWidth = 2 * ratio;
+            ctx.strokeRect(x - width / 2, top, width, height);
+            const text = `${label(entity)} · ${Math.round(foot.distance)}m` + (entity.player.held ? ` · ${entity.player.held}` : '');
+            const w = ctx.measureText(text).width + 8 * ratio;
+            ctx.fillStyle = 'rgba(0,0,0,.72)'; ctx.fillRect(x - w / 2, top - 18 * ratio, w, 16 * ratio);
+            ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.fillText(text, x, top - 3 * ratio);
+        }
+        else {
+            ctx.fillStyle = '#e6c15a'; ctx.beginPath(); ctx.arc(x, y, 3 * ratio, 0, 2 * Math.PI); ctx.fill();
+            const text = `${label(entity)} ${Math.round(foot.distance)}m`;
+            ctx.fillStyle = 'rgba(0,0,0,.6)'; const w = ctx.measureText(text).width + 6 * ratio;
+            ctx.fillRect(x + 5 * ratio, y - 8 * ratio, w, 15 * ratio);
+            ctx.fillStyle = '#e6e1d8'; ctx.textAlign = 'left'; ctx.fillText(text, x + 8 * ratio, y + 6 * ratio);
+        }
+    }
+}
+
+function renderList() {
+    const box = $('seen');
+    box.textContent = '';
+    if (!pose) return;
+
+    const heading = (text) => { const h = document.createElement('h3'); h.textContent = text; box.append(h); };
+    const people = [...entities.values()].filter((e) => e.player).sort((a, b) => distanceTo(a.p) - distanceTo(b.p));
+
+    heading(`People in view (${people.length})`);
+    if (people.length === 0) { const none = document.createElement('div'); none.className = 'none'; none.textContent = 'Nobody.'; box.append(none); }
+    for (const entity of people) {
+        const row = document.createElement('div'); row.className = 'row person';
+        const what = document.createElement('span'); what.className = 'what'; what.textContent = label(entity);
+        const details = [];
+        if (entity.player.held) details.push((entity.player.holstered ? 'carrying ' : 'holding ') + entity.player.held);
+        if (entity.player.wearing) details.push('wearing ' + entity.player.wearing.join(', '));
+        if (details.length) { const sub = document.createElement('span'); sub.className = 'sub'; sub.textContent = details.join(' · '); what.append(sub); }
+        const dist = document.createElement('span'); dist.className = 'dist'; dist.textContent = `${Math.round(distanceTo(entity.p))} m`;
+        row.append(what, dist); box.append(row);
+    }
+
+    const groups = new Map();
+    for (const entity of entities.values()) {
+        if (entity.player) continue;
+        const name = label(entity), d = distanceTo(entity.p);
+        const group = groups.get(name) || { count: 0, nearest: Infinity };
+        group.count++; group.nearest = Math.min(group.nearest, d);
+        groups.set(name, group);
+    }
+    heading(`Objects within reach (${entities.size - people.length})`);
+    for (const [name, group] of [...groups].sort((a, b) => a[1].nearest - b[1].nearest)) {
+        const row = document.createElement('div'); row.className = 'row';
+        const what = document.createElement('span'); what.className = 'what'; what.textContent = group.count > 1 ? `${name} × ${group.count}` : name;
+        const dist = document.createElement('span'); dist.className = 'dist'; dist.textContent = `${Math.round(group.nearest)} m`;
+        row.append(what, dist); box.append(row);
+    }
+}
+
+function renderHud() {
+    if (!pose) { $('hud').textContent = ''; return; }
+    const heading = ((pose.rotation[1] * 180 / Math.PI) % 360 + 360) % 360;
+    const compass = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(heading / 45) % 8];
+    const hour = Math.floor(pose.hour), minute = Math.floor((pose.hour - hour) * 60);
+    $('hud').textContent = `${watching} · facing ${compass} · game time ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+}
+
+function tick() {
+    if (dirty) {
+        dirty = false;
+        if (frame && imageData) pictureCtx.putImageData(imageData, 0, 0);
+        drawOverlay(); renderHud();
+    }
+    requestAnimationFrame(tick);
+}
+setInterval(() => { if (listDirty) { listDirty = false; renderList(); } }, 500);
+$('optLabels').addEventListener('change', () => { dirty = true; });
+$('optThings').addEventListener('change', () => { dirty = true; });
+$('watchBtn').addEventListener('click', () => watch($('camId').value));
+$('camId').addEventListener('keydown', (event) => { if (event.key === 'Enter') watch($('camId').value); });
+$('guildSel').addEventListener('change', () => {
+    guildId = $('guildSel').value;
+    send({ type: 'camera:unsubscribe' });
+    watching = null; entities.clear(); pose = null; frame = null; listDirty = true; dirty = true;
+    pictureCtx.clearRect(0, 0, picture.width, picture.height);
+    showMessage('Pick a camera', 'Type the identifier you gave the CCTV camera in the game and press Watch.');
+    renderSaved();
+});
+
+function connect() {
+    socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+    socket.addEventListener('open', () => { if (watching) watch(watching); });
+    socket.addEventListener('message', (event) => {
+        let message;
+        try { message = JSON.parse(event.data); } catch (e) { return; }
+        if (message.type === 'camera:rays') onRays(message);
+        else if (message.type === 'camera:view') onView(message);
+        else if (message.type === 'camera:info') { if (message.identifier === watching && message.width > 0) resetPicture(message.width, message.height); }
+        else if (message.type === 'camera:state') onState(message);
+    });
+    socket.addEventListener('close', (event) => {
+        if (event.code === 4401) { location.href = '/login'; return; }
+        $('status').textContent = 'reconnecting…';
+        setTimeout(connect, 3000);
+    });
+}
+
+async function boot() {
+    layout();
+    try {
+        const response = await fetch('/api/camera/guilds');
+        if (response.status === 401) { location.href = '/login'; return; }
+        guilds = await response.json();
+    }
+    catch (e) { guilds = []; }
+
+    const select = $('guildSel');
+    for (const guild of guilds) {
+        const option = document.createElement('option');
+        option.value = guild.guildId;
+        option.textContent = guild.serverName ? `${guild.name} · ${guild.serverName}` : guild.name;
+        select.append(option);
+    }
+    if (guilds.length === 0) {
+        showMessage('No server connected', 'None of your Discord servers has an active Rust server in the bot.');
+        return;
+    }
+
+    const params = new URLSearchParams(location.search);
+    guildId = guilds.some((g) => g.guildId === params.get('g')) ? params.get('g') : guilds[0].guildId;
+    select.value = guildId;
+    if (guilds.length < 2) select.style.display = 'none';
+    renderSaved();
+    if (params.get('c')) { watching = params.get('c').slice(0, 64); $('camId').value = watching; }
+    connect();
+    tick();
+}
+boot();
+</script>
+</body>
+</html>

@@ -42,8 +42,138 @@ const RELAY_SUBPROTOCOL = 'rustplus.auth.v1';
 */
 function loadProto() {
     return Fs.promises.readFile(PROTO_PATH, 'utf8').then((source) => {
-        return protobuf.parse(source.replace(/\buint32(\s+entityId\s*=)/g, 'uint64$1')).root;
+        source = source.replace(/\buint32(\s+entityId\s*=)/g, 'uint64$1');
+        return protobuf.parse(addCameraView(source)).root;
     });
+}
+
+/*
+    Camera feed as of the December 2026 update. A subscribe request has to carry a version (without
+    one the server answers update_app): 1 is the ray feed only, 2 adds a description of what the
+    camera sees (AppCameraView: every entity with its prefab, position, building grade, skin, and for
+    players what they wear and hold). Trees come in their own message. The ray data itself is
+    compressed differently too, see src/web/public/cameraRays.js.
+
+    Each addition is skipped when the library's proto does not look as expected (or already has it).
+*/
+const CAMERA_PROTO_ADDITIONS = [
+    ['message AppCameraSubscribe {', /message AppCameraSubscribe \{[^}]*\bversion\b/,
+        '\n\toptional uint32 version = 2;\n\trepeated uint64 knownTreeCells = 3;\n\toptional bool skipRays = 4;'],
+    ['message AppCameraInfo {', /message AppCameraInfo \{[^}]*\bversion\b/,
+        '\n\toptional uint32 version = 6;'],
+    ['message AppBroadcast {', /message AppBroadcast \{[^}]*\bcameraView\b/,
+        '\n\toptional AppTreeCells cameraTrees = 11;\n\toptional AppCameraView cameraView = 12;'],
+    ['message AppCameraRays {', /message AppCameraRays \{[^}]*\bsampleCount\b/,
+        '\n\toptional float timeOfDay = 6;\n\toptional Vector3 cameraPosition = 7;\n\toptional Vector3 cameraRotation = 8;' +
+        '\n\toptional Vector3 sampleRotation = 9;\n\toptional int32 sampleCount = 10;\n\toptional float sampleJitter = 11;' +
+        '\n\toptional uint32 jitterSeed = 12;\n\toptional double time = 13;']
+];
+
+const CAMERA_PROTO_MESSAGES = `
+message AppTreeCells {
+	optional float cellSize = 1;
+	optional int32 gridSize = 2;
+	optional float radius = 3;
+	repeated Cell cells = 4;
+
+	message Cell {
+		optional uint32 index = 1;
+		optional uint32 version = 2;
+		repeated uint32 prefabIds = 3;
+		repeated uint64 netIds = 4;
+		optional bytes trees = 5;
+		repeated Vector3 sizes = 6;
+	}
+}
+
+message AppCameraView {
+	optional float verticalFov = 1;
+	optional Vector3 cameraPosition = 2;
+	optional Vector3 cameraRotation = 3;
+	optional float hour = 4;
+	repeated VisibleEntity visibleEntities = 5;
+	repeated uint64 removedEntities = 6;
+	optional bool allEntities = 7;
+	optional double time = 8;
+
+	message VisibleEntity {
+		optional uint64 entityId = 1;
+		optional uint32 prefabId = 2;
+		optional Vector3 position = 3;
+		optional Vector3 rotation = 4;
+		optional float scale = 5;
+		optional int32 flags = 6;
+		optional int32 grade = 7;
+		optional uint64 skin = 8;
+		optional uint64 modelState = 9;
+		optional uint32 color = 10;
+		optional string name = 11;
+		optional VisiblePlayer player = 12;
+		optional Vector3 spin = 13;
+		optional Vector3 aim = 14;
+		optional float windSpeed = 15;
+		optional float windAim = 16;
+		optional uint32 model = 17;
+		optional float growth = 18;
+		optional float fruitScale = 19;
+		optional float health = 20;
+		optional int32 variant = 21;
+		optional VisiblePlayer figure = 22;
+		optional int32 figurePose = 23;
+		optional int32 coatSeed = 24;
+		optional uint64 wallpaperSkin = 25;
+		optional uint64 wallpaperSkin2 = 26;
+		optional float wallpaperRotation = 27;
+		optional float wallpaperRotation2 = 28;
+	}
+
+	message VisiblePlayer {
+		optional int32 pose = 1;
+		repeated int32 wearing = 2;
+		optional int32 modelFlags = 3;
+		optional int32 mountPose = 4;
+		optional float waterLevel = 5;
+		repeated uint32 bodyParts = 6;
+		optional uint32 skinSet = 7;
+		optional float lookPitch = 8;
+		optional uint32 gesture = 9;
+		optional HeldItem held = 10;
+		optional int32 heldAction = 11;
+		optional uint32 heldActionCount = 12;
+		repeated HeldItem carried = 13;
+		repeated uint32 wearingParts = 14;
+		optional uint32 mountPrefabId = 15;
+	}
+
+	message HeldItem {
+		optional uint32 prefabId = 1;
+		optional int32 flags = 2;
+		repeated HeldAttachment attachments = 3;
+		optional bool holstered = 4;
+	}
+
+	message HeldAttachment {
+		optional uint32 prefabId = 1;
+		optional Vector3 position = 2;
+		optional Vector3 rotation = 3;
+		optional int32 flags = 4;
+	}
+}
+`;
+
+function addCameraView(source) {
+    for (const [anchor, present, fields] of CAMERA_PROTO_ADDITIONS) {
+        if (!source.includes(anchor) || present.test(source)) continue;
+        source = source.replace(anchor, anchor + fields);
+    }
+    if (!/message AppCameraView\b/.test(source) && /cameraView = 12/.test(source)) source += CAMERA_PROTO_MESSAGES;
+    return source;
+}
+
+/* A websocket to the relay for one server and player, as RustPlus.connect() opens it. */
+function openSocket(relayServerId, authToken) {
+    const address = `wss://${RELAY_HOST}/socket/${relayServerId}?v=${Date.now()}`;
+    return new WebSocket(address, [RELAY_SUBPROTOCOL, b64url(authToken)], { origin: RELAY_ORIGIN });
 }
 
 /* A decoded uint64 is a Long object. The rest of the bot expects a plain number, as before; ids too
@@ -136,10 +266,7 @@ function connect(rustplus, relay) {
 
         rustplus.emit('connecting');
 
-        const address = `wss://${RELAY_HOST}/socket/${relay.relayServerId}?v=${Date.now()}`;
-        rustplus.websocket = new WebSocket(address, [RELAY_SUBPROTOCOL, b64url(relay.authToken)], {
-            origin: RELAY_ORIGIN
-        });
+        rustplus.websocket = openSocket(relay.relayServerId, relay.authToken);
 
         rustplus.websocket.on('open', () => {
             rustplus.emit('connected');
@@ -199,4 +326,6 @@ function pairingAddress(instance, body) {
     return { serverIp: 'relay', appPort: `${body.id}`, serverId: `relay-${body.id}` };
 }
 
-module.exports = { resolve, connect, pairingAddress, normaliseAuthToken, parseAuthToken, loadProto, plainId };
+module.exports = {
+    resolve, connect, pairingAddress, normaliseAuthToken, parseAuthToken, loadProto, plainId, openSocket
+};

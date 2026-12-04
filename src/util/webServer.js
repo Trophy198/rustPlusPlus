@@ -19,6 +19,7 @@ const { WebSocketServer } = require('ws');
 
 const Zlib = require('zlib');
 
+const CameraFeed = require('./cameraFeed.js');
 const Config = require('../../config');
 const getTeamHistoryStorage = require('./getTeamHistoryStorage');
 const Scrape = require('./scrape.js');
@@ -71,7 +72,7 @@ function start(client, port) {
             else if (msg.type === 'camera:unsubscribe') stopCamera(ws);
         });
 
-        /* Always release the camera (stops its resubscribe interval + rendering) when a
+        /* Always release the camera (closes its feed when nobody else watches) when a
            viewer leaves - critical on a constrained host. */
         ws.on('close', () => stopCamera(ws));
     });
@@ -115,6 +116,14 @@ function handleRequest(req, res) {
     if (url === '/timeline' || url === '/timeline.html') {
         return streamFile(res, Path.join(PUBLIC_DIR, 'timeline.html'), 'text/html; charset=utf-8');
     }
+
+    if (url === '/camera' || url === '/camera.html') {
+        return streamFile(res, Path.join(PUBLIC_DIR, 'camera.html'), 'text/html; charset=utf-8');
+    }
+    if (url === '/cameraRays.js') {
+        return streamFile(res, Path.join(PUBLIC_DIR, 'cameraRays.js'), 'text/javascript; charset=utf-8');
+    }
+    if (url === '/api/camera/guilds') return sendJson(req, res, 200, cameraGuilds(access));
 
     if (url.startsWith('/api/history/') || url.startsWith('/map/history/')) {
         return handleHistoryRequest(req, res, url, access);
@@ -406,35 +415,45 @@ function streamFile(res, filePath, contentType, cacheControl = 'no-cache') {
     stream.pipe(res);
 }
 
-/* Subscribe a viewer to a CCTV camera. The library renders the ray data into PNG frames
-   (via jimp) and emits 'render'; we stream each frame to this viewer. On-demand only, so it
-   costs nothing until someone actually watches a camera. */
-async function startCamera(ws, guildId, identifier) {
-    await stopCamera(ws); /* one camera per viewer */
+/* Guilds the viewer may watch cameras for: the ones with an active server. */
+function cameraGuilds(access) {
+    const guilds = [];
+    if (!theClient || !theClient.guilds) return guilds;
 
-    const rp = theClient && theClient.rustplusInstances && theClient.rustplusInstances[guildId];
-    if (!rp || typeof rp.getCamera !== 'function' || !rp.isOperational) {
-        try { ws.send(JSON.stringify({ type: 'camera:error', error: 'no active server connection' })); } catch (e) { /**/ }
-        return;
+    for (const guild of theClient.guilds.cache.values()) {
+        if (!WebAuth.canSee(access, guild.id)) continue;
+        const instance = theClient.getInstance(guild.id);
+        const server = instance && instance.activeServer && instance.serverList ?
+            instance.serverList[instance.activeServer] : null;
+        if (!server) continue;
+        guilds.push({
+            guildId: guild.id,
+            name: guild.name,
+            serverName: server.title || null,
+            accounts: CameraFeed.candidates(theClient, guild.id).length
+        });
     }
+    return guilds;
+}
+
+/* Let a viewer watch a CCTV camera (see cameraFeed.js). The browser draws the picture itself, so
+   this costs the bot no rendering; the feed is closed again when its last viewer leaves. */
+function startCamera(ws, guildId, identifier) {
+    stopCamera(ws); /* one camera per viewer */
+
+    const send = (message) => {
+        if (ws.readyState !== 1) return;
+        /* A viewer that cannot keep up skips pictures rather than piling them up in memory. */
+        if (message.type === 'camera:rays' && ws.bufferedAmount > 512 * 1024) return;
+        try { ws.send(JSON.stringify(message)); } catch (e) { /* ignore */ }
+    };
 
     try {
-        const cam = rp.getCamera(identifier);
-        const onRender = (png) => {
-            if (ws.readyState !== 1) return;
-            try { ws.send(JSON.stringify({ type: 'camera:frame', identifier, data: png.toString('base64') })); }
-            catch (e) { /* ignore */ }
-        };
-        cam.on('render', onRender);
-        ws._camera = cam;
-        await cam.subscribe();
-        try { ws.send(JSON.stringify({ type: 'camera:subscribed', identifier })); } catch (e) { /**/ }
+        ws._camera = CameraFeed.watch(theClient, guildId, identifier, send);
     }
     catch (e) {
         ws._camera = null;
-        const errMsg = errToString(e);
-        if (theClient) theClient.log('WEB', `camera subscribe failed [${identifier}]: ${errMsg}`, 'error');
-        try { ws.send(JSON.stringify({ type: 'camera:error', error: errMsg })); } catch (_e) { /**/ }
+        send({ type: 'camera:state', state: 'error', identifier: `${identifier}`.slice(0, 64), error: errToString(e) });
     }
 }
 
@@ -445,13 +464,10 @@ function errToString(e) {
     try { return JSON.stringify(e); } catch (_) { return String(e); }
 }
 
-async function stopCamera(ws) {
-    const cam = ws._camera;
+function stopCamera(ws) {
+    const camera = ws._camera;
     ws._camera = null;
-    if (cam) {
-        try { await cam.unsubscribe(); } catch (e) { /* ignore */ }
-        try { cam.removeAllListeners('render'); } catch (e) { /* ignore */ }
-    }
+    if (camera) camera.stop();
 }
 
 /* True only while at least one browser is connected - lets the bot skip snapshot work. */

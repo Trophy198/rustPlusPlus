@@ -1,0 +1,461 @@
+/*
+    Copyright (C) 2026
+
+    This program is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+    https://github.com/alexemanuelol/rustplusplus
+
+*/
+
+/*
+    Live camera feeds for the Web UI.
+
+    A feed is one CCTV camera (or drone, or turret) of a guild's active server, watched through a
+    connection of its own to the Rust+ relay, so the bot's main connection is left alone. The server
+    refuses cameras to a player who is in the game (player_online), so the feed tries every account
+    the guild has credentials and a pairing for until one is accepted.
+
+    Viewers of the same camera share a feed. It is closed when the last one leaves.
+
+    What a viewer receives (plain objects, sent as JSON by the web server):
+        { type: 'camera:state', state: 'connecting' | 'live' | 'error', ... }
+        { type: 'camera:info',  width, height, farPlane, version }
+        { type: 'camera:rays',  o: sampleOffset, n: sampleCount, d: base64 ray data }
+        { type: 'camera:view',  fov, position, rotation, hour, all, entities: [...], removed: [...] }
+*/
+
+const InstanceUtils = require('./instanceUtils.js');
+const RustAssets = require('./rustAssets.js');
+const RustRelay = require('./rustRelay.js');
+
+const CAMERA_VERSION = 2;
+const RESUBSCRIBE_MS = 10000;       /* the server drops a subscription after about 30 seconds */
+const REQUEST_TIMEOUT_MS = 10000;
+const RETRY_MS = 15000;
+const MAX_FEEDS_PER_GUILD = 2;
+const MAX_FEEDS = 6;
+const MAX_IDENTIFIER_LENGTH = 64;
+
+/* Answers that say this account cannot watch right now, while another one might. */
+const TRY_NEXT_ACCOUNT = new Set(['player_online', 'no_player', 'access_denied', 'no_team']);
+
+const feeds = new Map();    /* `${guildId}|${identifier}` -> Feed */
+let protoPromise = null;
+
+function loadProto() {
+    if (!protoPromise) {
+        protoPromise = RustRelay.loadProto().catch((e) => { protoPromise = null; throw e; });
+    }
+    return protoPromise;
+}
+
+/* Accounts that could watch a camera on the guild's active server. */
+function candidates(client, guildId) {
+    const instance = client.getInstance(guildId);
+    if (!instance || !instance.activeServer) return [];
+
+    const serverId = instance.activeServer;
+    const server = instance.serverList ? instance.serverList[serverId] : null;
+    if (!server) return [];
+
+    const credentials = InstanceUtils.readCredentialsFile(guildId) || {};
+    const lites = (instance.serverListLite && instance.serverListLite[serverId]) || {};
+
+    const pairings = new Map();
+    if (server.steamId && server.playerToken) {
+        pairings.set(`${server.steamId}`, { playerToken: server.playerToken, relayServerId: server.relayServerId });
+    }
+    for (const [steamId, lite] of Object.entries(lites)) {
+        if (!lite || !lite.playerToken || pairings.has(`${steamId}`)) continue;
+        pairings.set(`${steamId}`, { playerToken: lite.playerToken, relayServerId: lite.relayServerId || server.relayServerId });
+    }
+
+    const accounts = [];
+    for (const [steamId, pairing] of pairings) {
+        const credential = credentials[steamId];
+        const authToken = credential ? RustRelay.normaliseAuthToken(credential.rustplus_auth_token) : null;
+        if (!authToken || !pairing.relayServerId) continue;
+        accounts.push({ steamId: steamId, playerToken: Number(pairing.playerToken), relayServerId: pairing.relayServerId, authToken: authToken });
+    }
+    return accounts;
+}
+
+function round(value, digits = 2) {
+    const factor = 10 ** digits;
+    return Math.round((Number(value) || 0) * factor) / factor;
+}
+
+function vector(v) {
+    return v ? [round(v.x), round(v.y), round(v.z)] : [0, 0, 0];
+}
+
+class Feed {
+    constructor(client, guildId, identifier) {
+        this.client = client;
+        this.guildId = `${guildId}`;
+        this.identifier = identifier;
+        this.key = `${this.guildId}|${identifier}`;
+
+        this.viewers = new Set();
+        this.socket = null;
+        this.account = null;
+        this.info = null;
+        this.state = { type: 'camera:state', state: 'connecting', identifier: identifier };
+        this.entities = new Map();      /* entity id -> entity as sent to viewers */
+        this.lastView = null;           /* camera pose of the last view message */
+        this.seq = 0;
+        this.pending = new Map();
+        this.resubscribeTimer = null;
+        this.retryTimer = null;
+        this.closed = false;
+        this.generation = 0;
+    }
+
+    send(message) {
+        for (const viewer of this.viewers) {
+            try { viewer(message); } catch (e) { /* a broken viewer must not stop the feed */ }
+        }
+    }
+
+    setState(state, extra = {}) {
+        this.state = { type: 'camera:state', state: state, identifier: this.identifier, ...extra };
+        this.send(this.state);
+    }
+
+    /* Bring a viewer that joins a running feed up to date. */
+    greet(viewer) {
+        try {
+            viewer(this.state);
+            if (this.info) viewer(this.info);
+            if (this.lastView) {
+                viewer({ ...this.lastView, all: true, entities: [...this.entities.values()], removed: [] });
+            }
+        }
+        catch (e) { /* ignore */ }
+    }
+
+    log(text, level = 'info') {
+        try { this.client.log('WEB', `camera [${this.identifier}] guild ${this.guildId}: ${text}`, level); }
+        catch (e) { /* ignore */ }
+    }
+
+    async start() {
+        const generation = ++this.generation;
+        this.closeSocket();
+        this.setState('connecting');
+
+        let proto;
+        try { proto = await loadProto(); }
+        catch (e) { return this.fail('proto', {}, generation); }
+        if (this.closed || generation !== this.generation) return;
+
+        const inUse = new Set([...feeds.values()].filter((f) => f !== this && f.guildId === this.guildId && f.account)
+            .map((f) => f.account.steamId));
+        const accounts = candidates(this.client, this.guildId).filter((a) => !inUse.has(a.steamId));
+        if (accounts.length === 0) return this.fail('no_account', {}, generation);
+
+        const refused = [];
+        for (const account of accounts) {
+            const result = await this.tryAccount(proto, account, generation);
+            if (this.closed || generation !== this.generation) return;
+            if (result.ok) return;
+
+            refused.push({ account: account.steamId.slice(-4), error: result.error });
+            if (!TRY_NEXT_ACCOUNT.has(result.error) && result.error !== 'relay' && result.error !== 'timeout') {
+                return this.fail(result.error, { refused: refused }, generation);
+            }
+        }
+
+        /* Every account was turned away; the usual reason is that all of them are in the game. */
+        const errors = new Set(refused.map((r) => r.error));
+        this.fail(errors.size === 1 ? [...errors][0] : 'no_account_accepted', { refused: refused }, generation);
+    }
+
+    fail(error, extra, generation) {
+        if (this.closed || generation !== this.generation) return;
+        this.closeSocket();
+        this.account = null;
+        this.setState('error', { error: error, ...extra });
+
+        /* Someone may leave the game, or the camera may get power: look again while people watch. */
+        const permanent = error === 'update_app' || error === 'proto' || error === 'no_account';
+        if (!permanent && this.viewers.size > 0) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = setTimeout(() => { if (!this.closed && this.viewers.size > 0) this.start(); }, RETRY_MS);
+        }
+    }
+
+    tryAccount(proto, account, generation) {
+        const AppRequest = proto.lookupType('rustplus.AppRequest');
+        const AppMessage = proto.lookupType('rustplus.AppMessage');
+
+        return new Promise((resolve) => {
+            let settled = false;
+            const settle = (result) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timeout);
+                if (!result.ok) { try { socket.terminate(); } catch (e) { /* ignore */ } }
+                resolve(result);
+            };
+
+            let socket;
+            try { socket = RustRelay.openSocket(account.relayServerId, account.authToken); }
+            catch (e) { return resolve({ ok: false, error: 'relay' }); }
+
+            const timeout = setTimeout(() => settle({ ok: false, error: 'timeout' }), REQUEST_TIMEOUT_MS);
+            const request = (payload) => new Promise((done) => {
+                const seq = ++this.seq;
+                const timer = setTimeout(() => { this.pending.delete(seq); done({ error: { error: 'timeout' } }); }, REQUEST_TIMEOUT_MS);
+                this.pending.set(seq, (response) => { clearTimeout(timer); done(response); });
+                try {
+                    socket.send(AppRequest.encode(AppRequest.fromObject({
+                        seq: seq, playerId: account.steamId, playerToken: account.playerToken, ...payload
+                    })).finish());
+                }
+                catch (e) { this.pending.delete(seq); clearTimeout(timer); done({ error: { error: 'relay' } }); }
+            });
+            const subscribe = () => request({ cameraSubscribe: { cameraId: this.identifier, version: CAMERA_VERSION } });
+
+            socket.on('unexpected-response', (req, res) => {
+                settle({ ok: false, error: res && res.statusCode === 403 ? 'token_expired' : 'relay' });
+            });
+            socket.on('error', () => settle({ ok: false, error: 'relay' }));
+
+            socket.on('open', async () => {
+                const response = await subscribe();
+                if (this.closed || generation !== this.generation) return settle({ ok: false, error: 'cancelled' });
+                if (response.error) return settle({ ok: false, error: `${response.error.error || 'unknown'}` });
+
+                this.socket = socket;
+                this.account = account;
+                this.entities.clear();
+                this.lastView = null;
+
+                const info = response.cameraSubscribeInfo || {};
+                this.info = {
+                    type: 'camera:info', identifier: this.identifier,
+                    width: info.width || 0, height: info.height || 0, farPlane: info.farPlane || 0,
+                    version: info.version || 0, controlFlags: info.controlFlags || 0
+                };
+                this.send(this.info);
+                this.setState('live', { account: account.steamId.slice(-4), version: this.info.version });
+                this.log(`live (account ...${account.steamId.slice(-4)}, version ${this.info.version})`);
+
+                this.resubscribeTimer = setInterval(async () => {
+                    if (this.socket !== socket) return;
+                    const again = await subscribe();
+                    if (this.socket !== socket || !again.error) return;
+                    /* e.g. the account just joined the game: look for another one. */
+                    this.log(`resubscribe refused: ${again.error.error}`);
+                    this.start();
+                }, RESUBSCRIBE_MS);
+
+                settle({ ok: true });
+            });
+
+            socket.on('message', (data, isBinary) => {
+                if (!isBinary) return;
+                let message;
+                try { message = AppMessage.decode(data); } catch (e) { return; }
+
+                if (message.response && this.pending.has(message.response.seq)) {
+                    const callback = this.pending.get(message.response.seq);
+                    this.pending.delete(message.response.seq);
+                    return callback(message.response);
+                }
+                if (this.socket !== socket || !message.broadcast) return;
+                if (message.broadcast.cameraRays) this.onRays(message.broadcast.cameraRays);
+                if (message.broadcast.cameraView) this.onView(message.broadcast.cameraView);
+            });
+
+            socket.on('close', () => {
+                settle({ ok: false, error: 'relay' });
+                if (this.socket !== socket || this.closed) return;
+                this.socket = null;
+                this.fail('relay', {}, this.generation);
+            });
+        });
+    }
+
+    onRays(rays) {
+        if (this.viewers.size === 0 || !rays.rayData || !(rays.sampleCount > 0)) return;
+        this.send({
+            type: 'camera:rays',
+            o: rays.sampleOffset || 0,
+            n: rays.sampleCount,
+            d: Buffer.from(rays.rayData).toString('base64')
+        });
+    }
+
+    onView(view) {
+        const added = [];
+        const unknown = new Set();
+
+        for (const entity of view.visibleEntities || []) {
+            const id = `${entity.entityId}`;
+            const out = { id: id, prefab: entity.prefabId || 0, p: vector(entity.position) };
+
+            if (entity.name) out.name = entity.name;
+            if (entity.grade !== undefined && entity.grade !== null) out.grade = entity.grade;
+            if (entity.health !== undefined && entity.health !== null) out.health = round(entity.health);
+
+            if (entity.player) {
+                out.player = { pose: entity.player.pose || 0 };
+                const wearing = (entity.player.wearing || []).map((itemId) => this.itemName(itemId)).filter(Boolean);
+                if (wearing.length > 0) out.player.wearing = wearing;
+                if (entity.player.held && entity.player.held.prefabId) {
+                    out.player.heldPrefab = entity.player.held.prefabId;
+                    out.player.holstered = !!entity.player.held.holstered;
+                    unknown.add(entity.player.held.prefabId);
+                }
+            }
+
+            this.describe(out);
+            if (!out.kind && out.prefab) unknown.add(out.prefab);
+
+            this.entities.set(id, out);
+            added.push(out);
+        }
+
+        const removed = (view.removedEntities || []).map((id) => `${id}`);
+        for (const id of removed) this.entities.delete(id);
+
+        if (view.allEntities) {
+            const seen = new Set(added.map((e) => e.id));
+            for (const id of [...this.entities.keys()]) if (!seen.has(id)) this.entities.delete(id);
+        }
+
+        this.lastView = {
+            type: 'camera:view',
+            fov: round(view.verticalFov), position: vector(view.cameraPosition),
+            rotation: view.cameraRotation ? [round(view.cameraRotation.x, 4), round(view.cameraRotation.y, 4), round(view.cameraRotation.z, 4)] : [0, 0, 0],
+            hour: round(view.hour)
+        };
+        this.send({ ...this.lastView, all: !!view.allEntities, entities: added, removed: removed });
+
+        if (unknown.size > 0) this.resolveNames(unknown);
+    }
+
+    itemName(itemId) {
+        try {
+            const items = this.client.items;
+            return items && items.itemExist(`${itemId}`) ? items.getName(`${itemId}`) : null;
+        }
+        catch (e) { return null; }
+    }
+
+    /* Fill in what is known about an entity's prefab (and what a player holds) without waiting. */
+    describe(entity) {
+        const prefab = entity.prefab ? RustAssets.peek(entity.prefab) : null;
+        if (prefab) { entity.kind = prefab.name; entity.category = prefab.category; }
+
+        if (entity.player && entity.player.heldPrefab && !entity.player.held) {
+            const held = RustAssets.peek(entity.player.heldPrefab);
+            const itemId = RustAssets.itemForPrefab(entity.player.heldPrefab);
+            const name = (itemId && this.itemName(itemId)) || (held ? held.name : null);
+            if (name) entity.player.held = name;
+        }
+        return entity;
+    }
+
+    resolveNames(prefabIds) {
+        RustAssets.lookup(prefabIds).then(() => {
+            if (this.closed) return;
+            const updated = [];
+            for (const entity of this.entities.values()) {
+                const before = `${entity.kind}|${entity.player ? entity.player.held : ''}`;
+                this.describe(entity);
+                if (before !== `${entity.kind}|${entity.player ? entity.player.held : ''}`) updated.push(entity);
+            }
+            if (updated.length > 0 && this.lastView) {
+                this.send({ ...this.lastView, all: false, entities: updated, removed: [] });
+            }
+        }).catch(() => { /* names are optional */ });
+    }
+
+    closeSocket() {
+        clearInterval(this.resubscribeTimer);
+        clearTimeout(this.retryTimer);
+        this.resubscribeTimer = null;
+        this.retryTimer = null;
+        for (const callback of this.pending.values()) callback({ error: { error: 'cancelled' } });
+        this.pending.clear();
+
+        const socket = this.socket;
+        this.socket = null;
+        if (socket) {
+            try { socket.removeAllListeners('close'); socket.on('error', () => { /* ignore */ }); socket.close(); }
+            catch (e) { /* ignore */ }
+        }
+    }
+
+    close() {
+        this.closed = true;
+        this.generation++;
+        this.closeSocket();
+        this.viewers.clear();
+        feeds.delete(this.key);
+    }
+}
+
+/*
+    Watch a camera. `viewer` is called with every message; returns { stop() }.
+    Throws an Error whose message is a short code when the feed cannot be opened at all.
+*/
+function watch(client, guildId, identifier, viewer) {
+    identifier = typeof identifier === 'string' ? identifier.trim() : '';
+    if (identifier.length === 0 || identifier.length > MAX_IDENTIFIER_LENGTH) throw new Error('bad_identifier');
+
+    const key = `${guildId}|${identifier}`;
+    let feed = feeds.get(key);
+    if (!feed) {
+        if (feeds.size >= MAX_FEEDS) throw new Error('too_many_feeds');
+        if ([...feeds.values()].filter((f) => f.guildId === `${guildId}`).length >= MAX_FEEDS_PER_GUILD) {
+            throw new Error('too_many_feeds');
+        }
+        feed = new Feed(client, guildId, identifier);
+        feeds.set(key, feed);
+        feed.viewers.add(viewer);
+        feed.greet(viewer);
+        feed.start();
+    }
+    else {
+        feed.viewers.add(viewer);
+        feed.greet(viewer);
+        /* A feed waiting to retry starts right away for a new viewer. */
+        if (feed.state.state === 'error') feed.start();
+    }
+
+    let stopped = false;
+    return {
+        stop() {
+            if (stopped) return;
+            stopped = true;
+            feed.viewers.delete(viewer);
+            if (feed.viewers.size === 0) feed.close();
+        }
+    };
+}
+
+/* Close every feed of a guild (its server changed, or its web access was revoked). */
+function closeGuild(guildId) {
+    for (const feed of [...feeds.values()]) if (feed.guildId === `${guildId}`) feed.close();
+}
+
+function count() {
+    return feeds.size;
+}
+
+module.exports = { watch, closeGuild, count, candidates, Feed };

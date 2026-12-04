@@ -24,7 +24,8 @@
     A feed is one CCTV camera (or drone, or turret) of a guild's active server, watched through a
     connection of its own to the Rust+ relay, so the bot's main connection is left alone. The server
     refuses cameras to a player who is in the game (player_online), so the feed tries every account
-    the guild has credentials and a pairing for until one is accepted.
+    the guild has credentials and a pairing for until one is accepted. An account that already
+    watches another camera can be used again: the server counts cameras per connection.
 
     Viewers of the same camera share a feed. It is closed when the last one leaves.
 
@@ -226,9 +227,8 @@ class Feed {
         catch (e) { return this.fail('proto', {}, generation); }
         if (this.closed || generation !== this.generation) return;
 
-        const inUse = new Set([...feeds.values()].filter((f) => f !== this && f.guildId === this.guildId && f.account)
-            .map((f) => f.account.steamId));
-        const accounts = candidates(this.client, this.guildId).filter((a) => !inUse.has(a.steamId));
+        /* One account can watch several cameras at once, each over a connection of its own. */
+        const accounts = candidates(this.client, this.guildId);
         if (accounts.length === 0) return this.fail('no_account', {}, generation);
 
         const refused = [];

@@ -70,6 +70,9 @@ function start(client, port) {
                 if (WebAuth.canSee(ws._access, msg.guildId)) startCamera(ws, msg.guildId, msg.identifier);
             }
             else if (msg.type === 'camera:unsubscribe') stopCamera(ws);
+            else if (msg.type === 'camera:input') {
+                if (ws._camera) ws._camera.input(msg.b, msg.x, msg.y);
+            }
         });
 
         /* Always release the camera (closes its feed when nobody else watches) when a

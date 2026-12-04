@@ -33,6 +33,9 @@
         { type: 'camera:info',  width, height, farPlane, version }
         { type: 'camera:rays',  o: sampleOffset, n: sampleCount, d: base64 ray data }
         { type: 'camera:view',  fov, position, rotation, hour, all, entities: [...], removed: [...] }
+
+    Cameras that can turn (PTZ cameras, drones, turrets) are steered with input(): the same
+    buttons and mouse movement the Rust+ app sends. Everyone watching a camera shares its view.
 */
 
 const InstanceUtils = require('./instanceUtils.js');
@@ -46,6 +49,12 @@ const RETRY_MS = 15000;
 const MAX_FEEDS_PER_GUILD = 2;
 const MAX_FEEDS = 6;
 const MAX_IDENTIFIER_LENGTH = 64;
+const INPUT_INTERVAL_MS = 90;       /* the Rust+ app sends input ten times a second */
+const MAX_MOUSE_DELTA = 6;          /* one unit turns a camera about four degrees */
+
+/* AppCameraInput buttons a viewer may press. */
+const BUTTONS = { FORWARD: 2, BACKWARD: 4, LEFT: 8, RIGHT: 16, JUMP: 32, DUCK: 64, SPRINT: 128, FIRE_PRIMARY: 1024 };
+const ALLOWED_BUTTONS = Object.values(BUTTONS).reduce((all, button) => all | button, 0);
 
 /* Answers that say this account cannot watch right now, while another one might. */
 const TRY_NEXT_ACCOUNT = new Set(['player_online', 'no_player', 'access_denied', 'no_team']);
@@ -120,6 +129,49 @@ class Feed {
         this.retryTimer = null;
         this.closed = false;
         this.generation = 0;
+        this.request = null;            /* sends a request on the live connection */
+        this.lastInputAt = 0;
+        this.steer = { x: 0, y: 0, buttons: 0, held: 0, timer: null };
+    }
+
+    /*
+        Steer the camera. Movement from every viewer is added up and sent at most once per
+        INPUT_INTERVAL_MS, so nothing is lost when messages arrive in a burst. A pressed button is
+        always followed by a release, even if the viewer goes away in between.
+        Returns false when the camera cannot be steered right now.
+    */
+    input(buttons, x, y) {
+        if (!this.request || !this.info || this.state.state !== 'live') return false;
+        if (!(this.info.controlFlags > 0)) return false;
+
+        const steer = this.steer;
+        steer.x += Number(x) || 0;
+        steer.y += Number(y) || 0;
+        steer.buttons |= (Number(buttons) | 0) & ALLOWED_BUTTONS;
+        this.scheduleInput();
+        return true;
+    }
+
+    scheduleInput() {
+        const steer = this.steer;
+        if (steer.timer) return;
+        const wait = Math.max(0, this.lastInputAt + INPUT_INTERVAL_MS - Date.now());
+        steer.timer = setTimeout(() => { steer.timer = null; this.flushInput(); }, wait);
+    }
+
+    flushInput() {
+        const steer = this.steer;
+        if (!this.request) { steer.x = 0; steer.y = 0; steer.buttons = 0; steer.held = 0; return; }
+
+        const clamp = (value) => Math.max(-MAX_MOUSE_DELTA, Math.min(MAX_MOUSE_DELTA, value));
+        const x = clamp(steer.x), y = clamp(steer.y), buttons = steer.buttons;
+        steer.x = 0; steer.y = 0; steer.buttons = 0;
+        if (x === 0 && y === 0 && buttons === 0 && steer.held === 0) return;
+
+        this.lastInputAt = Date.now();
+        steer.held = buttons;
+        this.request({ cameraInput: { buttons: buttons, mouseDelta: { x: x, y: y } } });
+        if (buttons !== 0) this.scheduleInput();    /* the release */
     }
 
     send(message) {
@@ -240,6 +292,7 @@ class Feed {
 
                 this.socket = socket;
                 this.account = account;
+                this.request = request;
                 this.entities.clear();
                 this.lastView = null;
 
@@ -284,6 +337,7 @@ class Feed {
                 settle({ ok: false, error: 'relay' });
                 if (this.socket !== socket || this.closed) return;
                 this.socket = null;
+                this.request = null;
                 this.fail('relay', {}, this.generation);
             });
         });
@@ -393,8 +447,12 @@ class Feed {
         for (const callback of this.pending.values()) callback({ error: { error: 'cancelled' } });
         this.pending.clear();
 
+        clearTimeout(this.steer.timer);
+        this.steer = { x: 0, y: 0, buttons: 0, held: 0, timer: null };
+
         const socket = this.socket;
         this.socket = null;
+        this.request = null;
         if (socket) {
             try { socket.removeAllListeners('close'); socket.on('error', () => { /* ignore */ }); socket.close(); }
             catch (e) { /* ignore */ }
@@ -440,6 +498,9 @@ function watch(client, guildId, identifier, viewer) {
 
     let stopped = false;
     return {
+        input(buttons, x, y) {
+            return !stopped && feed.input(buttons, x, y);
+        },
         stop() {
             if (stopped) return;
             stopped = true;

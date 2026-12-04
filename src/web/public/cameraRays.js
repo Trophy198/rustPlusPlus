@@ -251,6 +251,28 @@
             for (let i = 3; i < this.pixels.length; i += 4) this.pixels[i] = 255;
         }
 
+        /* Move the picture by whole pixels (the camera turned); what scrolls in stays dark until
+           fresh samples arrive. */
+        shift(dx, dy) {
+            dx = Math.round(dx); dy = Math.round(dy);
+            if (dx === 0 && dy === 0) return;
+            const width = this.width, height = this.height;
+            const source = new Uint8ClampedArray(this.pixels), pixels = this.pixels;
+            for (let y = 0; y < height; y++) {
+                const fromY = y - dy;
+                for (let x = 0; x < width; x++) {
+                    const fromX = x - dx, to = 4 * (y * width + x);
+                    if (fromX < 0 || fromX >= width || fromY < 0 || fromY >= height) {
+                        pixels[to] = 8; pixels[to + 1] = 10; pixels[to + 2] = 12;
+                    }
+                    else {
+                        const from = 4 * (fromY * width + fromX);
+                        pixels[to] = source[from]; pixels[to + 1] = source[from + 1]; pixels[to + 2] = source[from + 2];
+                    }
+                }
+            }
+        }
+
         /* rays: { rayData: Uint8Array, sampleCount, sampleOffset } */
         add(rays) {
             const count = rays.sampleCount || 0;

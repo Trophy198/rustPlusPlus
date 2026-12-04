@@ -58,7 +58,11 @@
     .none { padding: 4px 12px; color: #6b655b; font-size: 12px; }
     #wrap { flex: 1 1 auto; position: relative; min-width: 0; background: #0d0b0a; display: flex; align-items: center; justify-content: center; }
     #stage { position: relative; }
-    #picture { display: block; image-rendering: pixelated; background: #000; }
+    #picture { display: block; image-rendering: pixelated; background: #000; touch-action: none; }
+    #picture.steer { cursor: grab; }
+    #picture.steer.dragging { cursor: grabbing; }
+    #steer { position: absolute; right: 10px; bottom: 8px; display: none; align-items: center; gap: 8px; }
+    #steer span { font-size: 12px; color: #cfc8bb; text-shadow: 0 1px 2px #000; }
     #overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
     #message {
         position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
@@ -105,6 +109,7 @@
             <canvas id="picture" width="320" height="180"></canvas>
             <canvas id="overlay"></canvas>
             <div id="hud"></div>
+            <div id="steer"><span>Drag the picture or use the arrow keys to look around</span><button id="zoomBtn">Zoom</button></div>
         </div>
         <div id="message"><div><b>Pick a camera</b>Type the identifier you gave the CCTV camera in the game and press Watch.</div></div>
     </div>
@@ -135,6 +140,7 @@ const ERRORS = {
 let socket = null, guilds = [], guildId = null, watching = null;
 let frame = null, imageData = null, dirty = false;
 let pose = null;                    /* { fov, position, rotation, hour } of the last view */
+let controlFlags = 0;               /* what this camera lets a viewer do (2: look around, 8: zoom) */
 const entities = new Map();
 let listDirty = false;
 
@@ -205,6 +211,7 @@ function watch(identifier) {
     watching = identifier;
     $('camId').value = identifier;
     entities.clear(); pose = null; frame = null; listDirty = true;
+    controlFlags = 0; picture.classList.remove('steer'); $('steer').style.display = 'none';
     pictureCtx.clearRect(0, 0, picture.width, picture.height);
     showMessage('Connecting…', 'Asking the game server for the camera.');
     send({ type: 'camera:subscribe', guildId: guildId, identifier: identifier });
@@ -240,7 +247,31 @@ function onRays(message) {
     catch (e) { /* a damaged message only costs part of one picture */ }
 }
 
+/* Smallest signed difference between two angles in radians. */
+function turn(from, to) {
+    let d = (to - from) % (2 * Math.PI);
+    if (d > Math.PI) d -= 2 * Math.PI;
+    if (d < -Math.PI) d += 2 * Math.PI;
+    return d;
+}
+
+function horizontalFov(verticalDegrees) {
+    const aspect = frame ? frame.width / frame.height : 16 / 9;
+    return 2 * Math.atan(Math.tan(verticalDegrees * Math.PI / 360) * aspect);
+}
+
 function onView(message) {
+    /* The picture fills in over about two seconds. When the camera turns, slide what is already
+       there so it stays under the name tags; after a zoom start over. */
+    if (pose && frame) {
+        if (Math.abs(message.fov - pose.fov) > 0.5) resetPicture(frame.width, frame.height);
+        else {
+            const dx = -turn(pose.rotation[1], message.rotation[1]) / horizontalFov(message.fov) * frame.width;
+            const dy = turn(pose.rotation[0], message.rotation[0]) / (message.fov * Math.PI / 180) * frame.height;
+            if (Math.abs(dx) >= 1 || Math.abs(dy) >= 1) frame.shift(dx, -dy);
+            else { message.rotation[1] = pose.rotation[1]; message.rotation[0] = pose.rotation[0]; }
+        }
+    }
     pose = { fov: message.fov, position: message.position, rotation: message.rotation, hour: message.hour };
     if (message.all) {
         const keep = new Set(message.entities.map((e) => e.id));
@@ -378,6 +409,50 @@ $('guildSel').addEventListener('change', () => {
     renderSaved();
 });
 
+/*
+    Looking around. One unit of mouse movement turns the camera about four degrees, measured on a
+    PTZ camera; the picture follows the pointer. Input goes out ten times a second like the Rust+
+    app does, and everyone watching the camera sees it turn.
+*/
+const DEGREES_PER_UNIT = 3.95, FIRE_PRIMARY = 1024;
+const steer = { x: 0, y: 0, buttons: 0, dragging: false, lastX: 0, lastY: 0, keys: new Set(), sentIdle: true };
+
+picture.addEventListener('pointerdown', (event) => {
+    if (!(controlFlags & 2) || !pose) return;
+    steer.dragging = true; steer.lastX = event.clientX; steer.lastY = event.clientY;
+    picture.setPointerCapture(event.pointerId); picture.classList.add('dragging');
+});
+picture.addEventListener('pointermove', (event) => {
+    if (!steer.dragging || !pose) return;
+    const degreesPerPixel = horizontalFov(pose.fov) * 180 / Math.PI / picture.clientWidth;
+    steer.x -= (event.clientX - steer.lastX) * degreesPerPixel / DEGREES_PER_UNIT;
+    steer.y += (event.clientY - steer.lastY) * degreesPerPixel / DEGREES_PER_UNIT;
+    steer.lastX = event.clientX; steer.lastY = event.clientY;
+});
+const endDrag = () => { steer.dragging = false; picture.classList.remove('dragging'); };
+picture.addEventListener('pointerup', endDrag);
+picture.addEventListener('pointercancel', endDrag);
+
+const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
+window.addEventListener('keydown', (event) => {
+    if (!(event.key in ARROWS) || !(controlFlags & 2) || document.activeElement === $('camId')) return;
+    steer.keys.add(event.key); event.preventDefault();
+});
+window.addEventListener('keyup', (event) => steer.keys.delete(event.key));
+window.addEventListener('blur', () => steer.keys.clear());
+$('zoomBtn').addEventListener('click', () => { steer.buttons = FIRE_PRIMARY; });
+
+setInterval(() => {
+    if (!(controlFlags & 2) || !pose) return;
+    for (const key of steer.keys) { steer.x += ARROWS[key][0] * 0.6; steer.y += ARROWS[key][1] * 0.6; }
+
+    const idle = Math.abs(steer.x) < 0.02 && Math.abs(steer.y) < 0.02 && steer.buttons === 0;
+    if (idle && steer.sentIdle) return;
+    send({ type: 'camera:input', b: steer.buttons, x: Math.round(steer.x * 1000) / 1000, y: Math.round(steer.y * 1000) / 1000 });
+    steer.sentIdle = idle;
+    steer.x = 0; steer.y = 0; steer.buttons = 0;
+}, 100);
+
 function connect() {
     socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
     socket.addEventListener('open', () => { if (watching) watch(watching); });
@@ -386,7 +461,14 @@ function connect() {
         try { message = JSON.parse(event.data); } catch (e) { return; }
         if (message.type === 'camera:rays') onRays(message);
         else if (message.type === 'camera:view') onView(message);
-        else if (message.type === 'camera:info') { if (message.identifier === watching && message.width > 0) resetPicture(message.width, message.height); }
+        else if (message.type === 'camera:info') {
+            if (message.identifier !== watching || !(message.width > 0)) return;
+            if (!frame || frame.width !== message.width || frame.height !== message.height) resetPicture(message.width, message.height);
+            controlFlags = message.controlFlags || 0;
+            picture.classList.toggle('steer', (controlFlags & 2) !== 0);
+            $('steer').style.display = controlFlags & 2 ? 'flex' : 'none';
+            $('zoomBtn').style.display = controlFlags & 8 ? '' : 'none';
+        }
         else if (message.type === 'camera:state') onState(message);
     });
     socket.addEventListener('close', (event) => {

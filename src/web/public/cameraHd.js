@@ -241,7 +241,7 @@ class Assets {
             const parts = [...(prefab.children || [])];
             /* Optional parts (the steps of a foundation, ...): one bit of the model state each. */
             (prefab.conditionalModels || []).forEach((part, bit) => {
-                if (options.modelState === undefined || (options.modelState >> bit) & 1) parts.push(part);
+                if (options.modelState === undefined || (options.modelState >> BigInt(bit)) & 1n) parts.push(part);
             });
 
             const built = await Promise.all(parts.map((part) => this.instantiate(part.id, { distance: options.distance, biome: options.biome }, depth + 1)));
@@ -937,7 +937,7 @@ export class HdView {
                 model = await this.assets.instantiate(data.prefab, {
                     grade: data.grade, skin: data.skin, distance: this.distance(entry.target),
                     biome: this.biomeAt ? this.biomeAt(data.p[0], data.p[2]) : undefined,
-                    modelState: data.ms !== undefined ? Number(BigInt(data.ms) & 0xffffffffn) : undefined
+                    modelState: data.ms !== undefined ? BigInt(data.ms) : (data.category === 'building' ? 0n : undefined)
                 });
             }
         }

@@ -63,6 +63,7 @@
     #picture.steer.dragging { cursor: grabbing; }
     #steer { position: absolute; right: 10px; bottom: 8px; display: none; align-items: center; gap: 8px; }
     #steer span { font-size: 12px; color: #cfc8bb; text-shadow: 0 1px 2px #000; }
+    #hd { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
     #overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
     #message {
         position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
@@ -99,6 +100,7 @@
             <div id="saved"></div>
         </div>
         <div class="block">
+            <label class="opt"><input type="checkbox" id="optHd" checked /> 3D models <span id="hdStatus" style="color:#8a8377"></span></label>
             <label class="opt"><input type="checkbox" id="optLabels" checked /> Name tags on the picture</label>
             <label class="opt"><input type="checkbox" id="optThings" /> Also tag objects (ore, boxes, ...)</label>
         </div>
@@ -107,6 +109,7 @@
     <div id="wrap">
         <div id="stage">
             <canvas id="picture" width="320" height="180"></canvas>
+            <canvas id="hd"></canvas>
             <canvas id="overlay"></canvas>
             <div id="hud"></div>
             <div id="steer"><span>Drag the picture or use the arrow keys to look around</span><button id="zoomBtn">Zoom</button></div>
@@ -115,6 +118,7 @@
     </div>
 </div>
 
+<script type="importmap">{ "imports": { "three": "/vendor/three/build/three.module.js", "three/addons/": "/vendor/three/addons/" } }</script>
 <script src="/cameraRays.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -190,6 +194,7 @@ function layout() {
     picture.style.width = w + 'px'; picture.style.height = h + 'px';
     const ratio = window.devicePixelRatio || 1;
     overlay.width = Math.round(w * ratio); overlay.height = Math.round(h * ratio);
+    if (hd) hd.resize(w, h, ratio);
     dirty = true;
 }
 window.addEventListener('resize', layout);
@@ -205,12 +210,33 @@ function send(message) {
     if (socket && socket.readyState === 1) socket.send(JSON.stringify(message));
 }
 
+/*
+    The 3D view (cameraHd.js) is a module and arrives after this script. It draws real models over
+    the ray picture; without WebGL 2 the page simply stays with the picture.
+*/
+let hd = null;
+function startHd() {
+    if (hd || !window.CameraHd || !window.CameraHd.supported()) return;
+    try { hd = new window.CameraHd.HdView($('hd'), { onStatus: (text) => { $('hdStatus').textContent = `· ${text}`; } }); }
+    catch (e) { hd = null; $('hdStatus').textContent = '· not available in this browser'; return; }
+    hd.setEnabled($('optHd').checked);
+    layout();
+    if (pose) hd.view({ ...pose, all: true, entities: [...entities.values()], removed: [] });
+}
+window.addEventListener('camerahd', startHd);
+$('optHd').checked = localStorage.getItem('rpp.camera.hd') !== '0';
+$('optHd').addEventListener('change', () => {
+    localStorage.setItem('rpp.camera.hd', $('optHd').checked ? '1' : '0');
+    if (hd) hd.setEnabled($('optHd').checked);
+});
+
 function watch(identifier) {
     identifier = `${identifier || ''}`.trim();
     if (!identifier || !guildId) return;
     watching = identifier;
     $('camId').value = identifier;
     entities.clear(); pose = null; frame = null; listDirty = true;
+    if (hd) hd.reset();
     controlFlags = 0; picture.classList.remove('steer'); $('steer').style.display = 'none';
     pictureCtx.clearRect(0, 0, picture.width, picture.height);
     showMessage('Connecting…', 'Asking the game server for the camera.');
@@ -236,6 +262,7 @@ function onState(message) {
         showMessage(title, text);
         $('status').textContent = '';
         entities.clear(); pose = null; listDirty = true; dirty = true;
+        if (hd) hd.reset();
     }
 }
 
@@ -279,6 +306,7 @@ function onView(message) {
     }
     for (const entity of message.entities) entities.set(entity.id, entity);
     for (const id of message.removed) entities.delete(id);
+    if (hd) hd.view(message);
     dirty = true; listDirty = true;
 }
 
@@ -510,5 +538,6 @@ async function boot() {
 }
 boot();
 </script>
+<script type="module" src="/cameraHd.js"></script>
 </body>
 </html>

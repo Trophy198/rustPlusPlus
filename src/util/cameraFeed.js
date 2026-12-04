@@ -365,8 +365,19 @@ class Feed {
             if (entity.grade !== undefined && entity.grade !== null) out.grade = entity.grade;
             if (entity.health !== undefined && entity.health !== null) out.health = round(entity.health);
 
+            /* What the 3D view needs to place the model: rotation in degrees (Unity order), size,
+               building skin and which optional parts are shown. */
+            if (entity.rotation) out.r = vector(entity.rotation);
+            if (entity.scale && Math.abs(entity.scale - 1) > 0.001) out.s = round(entity.scale, 3);
+            if (entity.skin && `${entity.skin}` !== '0') out.skin = `${entity.skin}`;
+            if (entity.modelState && `${entity.modelState}` !== '0') out.ms = `${entity.modelState}`;
+            if (entity.flags) out.flags = entity.flags;
+            if (entity.color) out.color = entity.color;
+
             if (entity.player) {
                 out.player = { pose: entity.player.pose || 0 };
+                if (entity.player.skinSet) out.player.skinSet = entity.player.skinSet;
+                if ((entity.player.wearing || []).length > 0) out.player.items = entity.player.wearing.map((itemId) => Number(itemId));
                 const wearing = (entity.player.wearing || []).map((itemId) => this.itemName(itemId)).filter(Boolean);
                 if (wearing.length > 0) out.player.wearing = wearing;
                 if (entity.player.held && entity.player.held.prefabId) {

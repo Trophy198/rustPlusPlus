@@ -34,6 +34,8 @@ const MAPS_DIR = Path.join(__dirname, '..', '..', 'maps');
 
 let httpServer = null;
 let wss = null;
+
+const VENDOR_TYPES = { '.js': 'text/javascript; charset=utf-8', '.wasm': 'application/wasm' };
 let theClient = null;
 
 /* Latest snapshot per guildId, so newly-connected browsers immediately get current state. */
@@ -123,8 +125,14 @@ function handleRequest(req, res) {
     if (url === '/camera' || url === '/camera.html') {
         return streamFile(res, Path.join(PUBLIC_DIR, 'camera.html'), 'text/html; charset=utf-8');
     }
-    if (url === '/cameraRays.js') {
-        return streamFile(res, Path.join(PUBLIC_DIR, 'cameraRays.js'), 'text/javascript; charset=utf-8');
+    if (url === '/cameraRays.js' || url === '/cameraHd.js') {
+        return streamFile(res, Path.join(PUBLIC_DIR, url.slice(1)), 'text/javascript; charset=utf-8');
+    }
+    /* three.js and its loaders, used by the 3D camera view. */
+    if (url.startsWith('/vendor/')) {
+        const type = VENDOR_TYPES[Path.extname(url)];
+        if (!type || !/^\/vendor\/[A-Za-z0-9_\-./]+$/.test(url) || url.includes('..')) { res.writeHead(404); return res.end(); }
+        return streamFile(res, Path.join(PUBLIC_DIR, url), type, 'public, max-age=86400');
     }
     if (url === '/api/camera/guilds') return sendJson(req, res, 200, cameraGuilds(access));
 

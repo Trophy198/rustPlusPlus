@@ -100,7 +100,8 @@
             <div id="saved"></div>
         </div>
         <div class="block">
-            <label class="opt"><input type="checkbox" id="optHd" checked /> 3D models <span id="hdStatus" style="color:#8a8377"></span></label>
+            <label class="opt"><input type="checkbox" id="optHd" checked /> 3D view</label>
+            <div id="hdStatus" style="color:#8a8377; font-size:11px; padding:0 0 4px 24px"></div>
             <label class="opt"><input type="checkbox" id="optLabels" checked /> Name tags on the picture</label>
             <label class="opt"><input type="checkbox" id="optThings" /> Also tag objects (ore, boxes, ...)</label>
         </div>
@@ -217,11 +218,18 @@ function send(message) {
 let hd = null;
 function startHd() {
     if (hd || !window.CameraHd || !window.CameraHd.supported()) return;
-    try { hd = new window.CameraHd.HdView($('hd'), { onStatus: (text) => { $('hdStatus').textContent = `· ${text}`; } }); }
-    catch (e) { hd = null; $('hdStatus').textContent = '· not available in this browser'; return; }
+    try { hd = new window.CameraHd.HdView($('hd'), { onStatus: (text) => { $('hdStatus').textContent = text; } }); }
+    catch (e) { hd = null; $('hdStatus').textContent = 'not available in this browser'; return; }
     hd.setEnabled($('optHd').checked);
     layout();
     if (pose) hd.view({ ...pose, all: true, entities: [...entities.values()], removed: [] });
+    if (worldReady) hd.loadWorld(worldAddress());
+    for (const message of pendingTrees.splice(0)) hd.trees(message);
+}
+const pendingTrees = [];            /* tree messages that came before the 3D view was ready */
+let worldReady = false;             /* the bot can supply the terrain around this camera */
+function worldAddress() {
+    return `/api/camera/world?g=${encodeURIComponent(guildId)}&c=${encodeURIComponent(watching)}`;
 }
 window.addEventListener('camerahd', startHd);
 $('optHd').checked = localStorage.getItem('rpp.camera.hd') !== '0';
@@ -237,6 +245,7 @@ function watch(identifier) {
     $('camId').value = identifier;
     entities.clear(); pose = null; frame = null; listDirty = true;
     if (hd) hd.reset();
+    worldReady = false; pendingTrees.length = 0;
     controlFlags = 0; picture.classList.remove('steer'); $('steer').style.display = 'none';
     pictureCtx.clearRect(0, 0, picture.width, picture.height);
     showMessage('Connecting…', 'Asking the game server for the camera.');
@@ -489,6 +498,12 @@ function connect() {
         try { message = JSON.parse(event.data); } catch (e) { return; }
         if (message.type === 'camera:rays') onRays(message);
         else if (message.type === 'camera:view') onView(message);
+        else if (message.type === 'camera:trees') { if (hd) hd.trees(message); else pendingTrees.push(message); }
+        else if (message.type === 'camera:world') {
+            if (message.identifier !== watching) return;
+            worldReady = !!message.map;
+            if (hd && worldReady) hd.loadWorld(worldAddress());
+        }
         else if (message.type === 'camera:info') {
             if (message.identifier !== watching || !(message.width > 0)) return;
             if (!frame || frame.width !== message.width || frame.height !== message.height) resetPicture(message.width, message.height);

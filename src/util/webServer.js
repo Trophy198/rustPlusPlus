@@ -135,6 +135,7 @@ function handleRequest(req, res) {
         return streamFile(res, Path.join(PUBLIC_DIR, url), type, 'public, max-age=86400');
     }
     if (url === '/api/camera/guilds') return sendJson(req, res, 200, cameraGuilds(access));
+    if (url === '/api/camera/world') return sendCameraWorld(req, res, access);
 
     if (url.startsWith('/api/history/') || url.startsWith('/map/history/')) {
         return handleHistoryRequest(req, res, url, access);
@@ -424,6 +425,27 @@ function streamFile(res, filePath, contentType, cacheControl = 'no-cache') {
         res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': cacheControl });
     });
     stream.pipe(res);
+}
+
+/* Terrain and map prefabs around a camera that is being watched (binary, see RustMap.patch). */
+function sendCameraWorld(req, res, access) {
+    const query = new URL(req.url, 'http://localhost').searchParams;
+    const guildId = `${query.get('g') || ''}`, identifier = `${query.get('c') || ''}`;
+    if (!/^\d+$/.test(guildId) || !WebAuth.canSee(access, guildId)) return sendJson(req, res, 403, { error: 'Forbidden.' });
+
+    CameraFeed.world(guildId, identifier).then((buffer) => {
+        const headers = { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'private, max-age=300' };
+        if (!/\bgzip\b/.test(req.headers['accept-encoding'] || '')) { res.writeHead(200, headers); return res.end(buffer); }
+        Zlib.gzip(buffer, { level: 4 }, (error, zipped) => {
+            if (error) { res.writeHead(500); return res.end(); }
+            headers['Content-Encoding'] = 'gzip';
+            res.writeHead(200, headers);
+            res.end(zipped);
+        });
+    }).catch((e) => {
+        if (!e || e.message !== 'not_available') theClient.log('CAMERA', `terrain for ${identifier}: ${errToString(e)}`, 'error');
+        sendJson(req, res, 404, { error: 'No terrain for this camera.' });
+    });
 }
 
 /* Guilds the viewer may watch cameras for: the ones with an active server. */

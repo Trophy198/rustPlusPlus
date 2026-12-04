@@ -57,6 +57,10 @@ function loadProto() {
     Each addition is skipped when the library's proto does not look as expected (or already has it).
 */
 const CAMERA_PROTO_ADDITIONS = [
+    /* Server info: where the map file is and which build of the game it runs. */
+    ['message AppInfo {', /message AppInfo \{[^}]*\blevelUrl\b/,
+        '\n\toptional bool camerasEnabled = 16;\n\toptional string levelUrl = 17;\n\toptional string mapImageUrl = 18;' +
+        '\n\toptional string changeset = 19;\n\toptional string branch = 20;\n\toptional int64 buildDate = 21;'],
     ['message AppCameraSubscribe {', /message AppCameraSubscribe \{[^}]*\bversion\b/,
         '\n\toptional uint32 version = 2;\n\trepeated uint64 knownTreeCells = 3;\n\toptional bool skipRays = 4;'],
     ['message AppCameraInfo {', /message AppCameraInfo \{[^}]*\bversion\b/,

@@ -15,4 +15,5 @@ data/teamHistory.sqlite
 data/teamHistory.sqlite-shm
 data/teamHistory.sqlite-wal
 data/teamHistoryMaps/
+data/cameraMaps/
 data/webSessionSecret

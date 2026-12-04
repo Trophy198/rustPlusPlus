@@ -33,6 +33,13 @@
         { type: 'camera:info',  width, height, farPlane, version }
         { type: 'camera:rays',  o: sampleOffset, n: sampleCount, d: base64 ray data }
         { type: 'camera:view',  fov, position, rotation, hour, all, entities: [...], removed: [...] }
+        { type: 'camera:world', map: whether the terrain can be had (see world()), buildDate }
+        { type: 'camera:trees', cellSize, gridSize, radius, cells: [{ i: index, p: prefab ids, d: base64 }] }
+
+    Trees are not entities: the map is divided into square cells and the server sends, per cell,
+    the trees standing in it, nine bytes each (which of the cell's prefabs, x and z within the
+    cell, height, rotation, size). It sends a cell again only when its version changes, as long
+    as the subscription says which versions are known.
 
     Cameras that can turn (PTZ cameras, drones, turrets) are steered with input(): the same
     buttons and mouse movement the Rust+ app sends. Everyone watching a camera shares its view.
@@ -40,6 +47,7 @@
 
 const InstanceUtils = require('./instanceUtils.js');
 const RustAssets = require('./rustAssets.js');
+const RustMap = require('./rustMap.js');
 const RustRelay = require('./rustRelay.js');
 
 const CAMERA_VERSION = 2;
@@ -132,6 +140,10 @@ class Feed {
         this.request = null;            /* sends a request on the live connection */
         this.lastInputAt = 0;
         this.steer = { x: 0, y: 0, buttons: 0, held: 0, timer: null };
+        this.treeCells = new Map();     /* cell index -> { i, v, p, d } as sent to viewers */
+        this.treeGrid = null;
+        this.world = null;              /* 'camera:world' message, once the server's info is known */
+        this.levelUrl = null;
     }
 
     /*
@@ -190,6 +202,8 @@ class Feed {
         try {
             viewer(this.state);
             if (this.info) viewer(this.info);
+            if (this.world) viewer(this.world);
+            if (this.treeGrid && this.treeCells.size > 0) viewer({ type: 'camera:trees', ...this.treeGrid, cells: [...this.treeCells.values()] });
             if (this.lastView) {
                 viewer({ ...this.lastView, all: true, entities: [...this.entities.values()], removed: [] });
             }
@@ -278,7 +292,11 @@ class Feed {
                 }
                 catch (e) { this.pending.delete(seq); clearTimeout(timer); done({ error: { error: 'relay' } }); }
             });
-            const subscribe = () => request({ cameraSubscribe: { cameraId: this.identifier, version: CAMERA_VERSION } });
+            /* A known cell is named by its index (high 32 bits) and version (low 32 bits). */
+            const subscribe = () => request({ cameraSubscribe: {
+                cameraId: this.identifier, version: CAMERA_VERSION,
+                knownTreeCells: [...this.treeCells.values()].map((cell) => cell.i * 4294967296 + cell.v)
+            } });
 
             socket.on('unexpected-response', (req, res) => {
                 settle({ ok: false, error: res && res.statusCode === 403 ? 'token_expired' : 'relay' });
@@ -315,6 +333,17 @@ class Feed {
                     this.start();
                 }, RESUBSCRIBE_MS);
 
+                /* For the 3D view: which map the server runs and which build of the game. */
+                request({ getInfo: {} }).then((answer) => {
+                    if (this.socket !== socket || !answer || !answer.info) return;
+                    this.world = {
+                        type: 'camera:world', identifier: this.identifier,
+                        map: RustMap.acceptable(answer.info.levelUrl), buildDate: Number(`${answer.info.buildDate || 0}`) || 0
+                    };
+                    this.levelUrl = this.world.map ? answer.info.levelUrl : null;
+                    this.send(this.world);
+                });
+
                 settle({ ok: true });
             });
 
@@ -331,6 +360,7 @@ class Feed {
                 if (this.socket !== socket || !message.broadcast) return;
                 if (message.broadcast.cameraRays) this.onRays(message.broadcast.cameraRays);
                 if (message.broadcast.cameraView) this.onView(message.broadcast.cameraView);
+                if (message.broadcast.cameraTrees) this.onTrees(message.broadcast.cameraTrees);
             });
 
             socket.on('close', () => {
@@ -351,6 +381,32 @@ class Feed {
             n: rays.sampleCount,
             d: Buffer.from(rays.rayData).toString('base64')
         });
+    }
+
+    onTrees(trees) {
+        this.treeGrid = { cellSize: trees.cellSize || 0, gridSize: trees.gridSize || 0, radius: trees.radius || 0 };
+        if (!(this.treeGrid.cellSize > 0) || !(this.treeGrid.gridSize > 0)) return;
+
+        const fresh = [];
+        for (const cell of trees.cells || []) {
+            const out = {
+                i: cell.index || 0, v: cell.version || 0, p: (cell.prefabIds || []).map(Number),
+                d: Buffer.from(cell.trees || []).toString('base64')
+            };
+            this.treeCells.set(out.i, out);
+            fresh.push(out);
+        }
+
+        /* Cells the camera has left behind (a drone flies) are of no use any more. */
+        if (this.lastView) {
+            const { cellSize, gridSize, radius } = this.treeGrid, half = gridSize * cellSize / 2;
+            const [x, , z] = this.lastView.position;
+            for (const index of [...this.treeCells.keys()]) {
+                const cx = (index % gridSize + 0.5) * cellSize - half, cz = (Math.floor(index / gridSize) + 0.5) * cellSize - half;
+                if (Math.hypot(cx - x, cz - z) > 1.5 * radius + cellSize) this.treeCells.delete(index);
+            }
+        }
+        if (fresh.length > 0) this.send({ type: 'camera:trees', ...this.treeGrid, cells: fresh });
     }
 
     onView(view) {
@@ -530,4 +586,16 @@ function count() {
     return feeds.size;
 }
 
-module.exports = { watch, closeGuild, count, candidates, Feed };
+/*
+    The terrain and map prefabs around a camera that is being watched, as RustMap.patch() packs
+    them. The position is the camera's own: a viewer cannot ask for another part of the map.
+*/
+async function world(guildId, identifier) {
+    const feed = feeds.get(`${guildId}|${identifier}`);
+    if (!feed || !feed.levelUrl || !feed.lastView) throw new Error('not_available');
+    const map = await RustMap.open(feed.levelUrl);
+    const [x, , z] = feed.lastView.position;
+    return map.patch(x, z);
+}
+
+module.exports = { watch, closeGuild, count, candidates, world, Feed };
